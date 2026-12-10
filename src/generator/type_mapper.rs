@@ -297,6 +297,13 @@ mod tests {
     }
 
     #[test]
+    fn test_external_types_jiff() {
+        assert_eq!(primitive_to_typescript("DateTime"), "string");
+        assert_eq!(primitive_to_typescript("ZonedDateTime"), "string");
+        assert_eq!(primitive_to_typescript("Timestamp"), "string");
+    }
+
+    #[test]
     fn test_external_types_uuid() {
         assert_eq!(primitive_to_typescript("Uuid"), "string");
     }

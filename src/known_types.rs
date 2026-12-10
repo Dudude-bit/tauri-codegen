@@ -30,6 +30,9 @@ pub const EXTERNAL_STRING_TYPES: &[&str] = &[
     "PrimitiveDateTime",
     "Date",
     "Time",
+    // jiff
+    "Timestamp",
+    "ZonedDateTime",
     // uuid
     "Uuid",
     // decimal

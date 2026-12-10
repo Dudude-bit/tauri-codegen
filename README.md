@@ -19,7 +19,7 @@ A powerful CLI tool to automatically generate TypeScript bindings from your Rust
     - Provides `#[derive(tauri_ts_generator::TS)]` to register the `ts` attribute namespace.
 - **Smart Type Mapping**:
     - Maps common Rust types (`String`, `Vec`, `Option`, `Result`) to TypeScript equivalents.
-    - Handles external crate types like `chrono::DateTime`, `uuid::Uuid`, `url::Url`, and `rust_decimal::Decimal`.
+    - Handles external crate types like `chrono::DateTime`, `uuid::Uuid`, `jiff::Timestamp`, `url::Url`, and `rust_decimal::Decimal`.
 - **Async Handling**: Correctly generates `Promise<T>` for async commands.
 - **Tauri Integration**:
     - Automatically imports `invoke` from `@tauri-apps/api/core`.
@@ -172,6 +172,7 @@ Common types from popular crates are mapped automatically:
 
 - **Chrono**: `DateTime`, `NaiveDate`, `NaiveTime` → `string`
 - **Time**: `OffsetDateTime`, `Date` → `string`
+- **Jiff**: `Timestamp`, `ZonedDateTime`, `civil::DateTime` -> `string`
 - **Uuid**: `Uuid` → `string`
 - **Url**: `Url` → `string`
 - **Rust Decimal**: `Decimal` → `string`
