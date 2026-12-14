@@ -116,6 +116,90 @@ fn jiff_module_aliases_and_local_modules() {
 }
 
 #[test]
+fn jiff_resolves_chained_imports_and_parent_files() {
+    let project = Project::with_source(
+        r#"
+        use jiff as clock;
+        use clock::{Timestamp as Instant, ZonedDateTime};
+        mod commands;
+        #[tauri::command]
+        fn store(at: self::Instant) -> ZonedDateTime { todo!() }
+        "#,
+    );
+    project.add_source(
+        "main.rs",
+        r#"
+        pub struct Instant { pub seconds: i64 }
+        #[tauri::command]
+        fn echo(at: Instant) -> Instant { todo!() }
+    "#,
+    );
+    project.add_source(
+        "commands.rs",
+        r#"
+        use super::ZonedDateTime as Meeting;
+        pub struct Event { pub start: super::Instant, pub stop: Meeting }
+        #[tauri::command]
+        fn schedule(at: super::Instant, meeting: Meeting) -> Event { todo!() }
+    "#,
+    );
+    run_generate_ok(&project);
+    let commands = std::fs::read_to_string(&project.commands_out).unwrap();
+    let types = std::fs::read_to_string(&project.types_out).unwrap();
+    assert!(
+        commands.contains("store(at: string): Promise<string>"),
+        "{commands}"
+    );
+    assert!(
+        commands.contains("schedule(at: string, meeting: string): Promise<Event>"),
+        "{commands}"
+    );
+    assert!(types.contains("start: string;"), "{types}");
+    assert!(types.contains("stop: string;"), "{types}");
+    assert!(
+        commands.contains("echo(at: Instant): Promise<Instant>"),
+        "{commands}"
+    );
+}
+
+#[test]
+fn jiff_alias_of_an_application_module_is_local() {
+    let project = Project::with_source(
+        r#"
+        mod models {
+            pub mod jiff {
+                pub struct Timestamp { pub seconds: i64 }
+                pub struct DateTime { pub millis: i64 }
+            }
+        }
+        mod first {
+            use crate::models::jiff as jiff;
+            use jiff::Timestamp;
+            #[tauri::command]
+            fn local(t: Timestamp) -> jiff::Timestamp { todo!() }
+        }
+        mod second {
+            use crate::models::jiff::{self, Timestamp};
+            #[tauri::command]
+            fn dated(t: Timestamp, d: jiff::DateTime) -> jiff::Timestamp { todo!() }
+        }
+        "#,
+    );
+    run_generate_ok(&project);
+    let commands = std::fs::read_to_string(&project.commands_out).unwrap();
+    let types = std::fs::read_to_string(&project.types_out).unwrap();
+    assert!(
+        commands.contains("local(t: Timestamp): Promise<Timestamp>"),
+        "{commands}"
+    );
+    assert!(
+        commands.contains("dated(t: Timestamp, d: DateTime): Promise<Timestamp>"),
+        "{commands}"
+    );
+    assert!(types.contains("export interface DateTime"), "{types}");
+}
+
+#[test]
 fn crate_qualified_path_in_command_signature() {
     let project = Project::with_source(
         r#"

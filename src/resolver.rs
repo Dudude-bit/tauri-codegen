@@ -9,6 +9,9 @@
 
 mod helpers;
 mod imports;
+mod type_paths;
+
+pub(crate) use type_paths::TypeScope;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,6 +74,8 @@ pub struct ImportedType {
 /// `type_definitions` and `files[_].local_types` stay consistent.
 #[derive(Debug, Default)]
 pub struct ModuleResolver {
+    // Unlike the file index, keep inline module imports separate here.
+    scopes: HashMap<String, FileScope>,
     /// File path -> FileScope
     pub(crate) files: HashMap<PathBuf, FileScope>,
     /// Type name -> list of files that define it

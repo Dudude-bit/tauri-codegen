@@ -3,7 +3,7 @@ use crate::known_types::{
     JIFF_STRING_TYPES, JSON_VALUE_TYPE,
 };
 use crate::models::RustType;
-use crate::resolver::FileScope;
+use crate::resolver::{ModuleResolver, TypeScope};
 use std::collections::HashSet;
 use syn::{GenericArgument, PathArguments, Type};
 
@@ -14,13 +14,13 @@ pub fn parse_type(ty: &Type) -> RustType {
 
 /// Parse a Rust type with known generic parameters from the parent struct/enum
 pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> RustType {
-    parse_in_scope(ty, generic_params, &FileScope::default())
+    parse_in_scope(ty, generic_params, &ModuleResolver::new().root_scope())
 }
 
 pub(super) fn parse_in_scope(
     ty: &Type,
     generic_params: &HashSet<String>,
-    scope: &FileScope,
+    scope: &TypeScope<'_>,
 ) -> RustType {
     let parse = |ty: &Type| parse_in_scope(ty, generic_params, scope);
     match ty {
@@ -31,10 +31,6 @@ pub(super) fn parse_in_scope(
                 // First check if it's a known generic parameter from the context
                 if type_path.path.get_ident().is_some() && generic_params.contains(&name) {
                     return RustType::Generic(name);
-                }
-
-                if let Some(jiff_name) = jiff_type(&type_path.path, &name, scope) {
-                    return RustType::Primitive(jiff_name);
                 }
 
                 // Check if it's a known primitive type
@@ -48,8 +44,14 @@ pub(super) fn parse_in_scope(
                     return RustType::Primitive(normalized);
                 }
 
-                // Check if it's a known external type that serializes to string
-                if EXTERNAL_STRING_TYPES.contains(&name.as_str()) {
+                let origin = scope.resolve(&type_path.path);
+                let resolved = origin.as_deref().unwrap_or(&name);
+                if JIFF_STRING_TYPES.contains(&resolved) {
+                    return RustType::Primitive(crate::utils::simple_name(resolved).to_owned());
+                }
+                if EXTERNAL_STRING_TYPES.contains(&name.as_str())
+                    && !resolved.starts_with("crate::")
+                {
                     return RustType::Primitive(name);
                 }
 
@@ -185,40 +187,6 @@ pub(super) fn parse_in_scope(
 
         _ => RustType::Unknown(format!("{:?}", ty)),
     }
-}
-
-fn jiff_type(path: &syn::Path, name: &str, scope: &FileScope) -> Option<String> {
-    if path.get_ident().is_some() {
-        return match scope.imports.get(name).map(|i| i.path.as_slice()) {
-            Some([root, ty]) if root == "jiff" && JIFF_STRING_TYPES.contains(&ty.as_str()) => {
-                Some(ty.clone())
-            }
-            Some([root, module, ty])
-                if root == "jiff"
-                    && module == "civil"
-                    && matches!(ty.as_str(), "DateTime" | "Date" | "Time") =>
-            {
-                Some(ty.clone())
-            }
-            None if JIFF_STRING_TYPES.contains(&name)
-                && scope.wildcard_imports.iter().any(|p| p == &["jiff"]) =>
-            {
-                Some(name.to_owned())
-            }
-            _ => None,
-        };
-    }
-
-    if path.segments.len() != 2 || !JIFF_STRING_TYPES.contains(&name) {
-        return None;
-    }
-    let root = &path.segments.first()?.ident;
-    if path.leading_colon.is_none() {
-        if let Some(import) = scope.imports.get(&root.to_string()) {
-            return (import.path == ["jiff"]).then(|| name.to_owned());
-        }
-    }
-    (root == "jiff").then(|| name.to_owned())
 }
 
 /// Extract a single generic type argument (for Vec<T>, Option<T>)

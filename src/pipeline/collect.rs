@@ -17,7 +17,7 @@ use crate::models::{
     walk_custom_type_names, RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand,
     VariantData,
 };
-use crate::parser::{parse_types, ParseOptions, ParsedTypes};
+use crate::parser::{type_parser::types_in_scope, ParseOptions, ParsedTypes};
 use crate::resolver::{ModuleResolver, ResolutionResult};
 use crate::utils::simple_name;
 
@@ -225,8 +225,14 @@ impl<'a> CollectState<'a> {
                 return false;
             }
         };
-        match parse_types(&content, type_file, ParseOptions::SOURCE_ALL) {
-            Ok(parsed) => {
+        match syn::parse_file(&content) {
+            Ok(syntax) => {
+                let parsed = types_in_scope(
+                    &syntax.items,
+                    type_file,
+                    ParseOptions::SOURCE_ALL,
+                    self.resolver,
+                );
                 self.parsed_files
                     .insert(type_file.to_path_buf(), Arc::new(parsed));
                 true

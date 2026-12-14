@@ -48,7 +48,13 @@ pub const EXTERNAL_STRING_TYPES: &[&str] = &[
 
 // These names also occur in application models. Only classify them after
 // checking the Rust path or import, unlike the legacy name-only mappings.
-pub(crate) const JIFF_STRING_TYPES: &[&str] = &["Timestamp", "ZonedDateTime"];
+pub(crate) const JIFF_STRING_TYPES: &[&str] = &[
+    "jiff::Timestamp",
+    "jiff::ZonedDateTime",
+    "jiff::civil::DateTime",
+    "jiff::civil::Date",
+    "jiff::civil::Time",
+];
 
 /// Types that serialize to numbers
 pub const EXTERNAL_NUMBER_TYPES: &[&str] = &["Duration"];
@@ -70,7 +76,10 @@ pub fn is_primitive_type(name: &str) -> bool {
 
 /// Check if a type name is a known external type (serializes to string)
 pub fn is_external_string_type(name: &str) -> bool {
-    EXTERNAL_STRING_TYPES.contains(&name) || JIFF_STRING_TYPES.contains(&name)
+    EXTERNAL_STRING_TYPES.contains(&name)
+        || JIFF_STRING_TYPES
+            .iter()
+            .any(|path| crate::utils::simple_name(path) == name)
 }
 
 /// Check if a type name is a known external type (serializes to number)
