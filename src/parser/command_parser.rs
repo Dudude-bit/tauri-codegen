@@ -1,9 +1,10 @@
 use crate::models::{CommandArg, RustType, TauriCommand};
+use crate::resolver::FileScope;
 use anyhow::Result;
 use std::path::Path;
 use syn::{FnArg, ReturnType};
 
-use super::type_extractor::parse_type;
+use super::type_extractor::parse_in_scope;
 
 /// Parse a Rust source file and extract Tauri commands.
 ///
@@ -16,6 +17,7 @@ pub fn parse_commands(content: &str, source_file: &Path) -> Result<Vec<TauriComm
         &syntax.items,
         &|_sig, attrs| attrs.iter().any(is_tauri_command_attr),
         source_file,
+        &FileScope::default(),
         &mut commands,
     );
     Ok(commands)
@@ -65,6 +67,7 @@ pub fn parse_expanded_commands(content: &str, source_file: &Path) -> Result<Vec<
         &syntax.items,
         &|sig, _attrs| command_names.contains(&sig.ident.to_string()),
         source_file,
+        &FileScope::default(),
         &mut commands,
     );
     Ok(commands)
@@ -83,10 +86,12 @@ fn walk_for_commands<F>(
     items: &[syn::Item],
     is_command: &F,
     source_file: &Path,
+    parent: &FileScope,
     out: &mut Vec<TauriCommand>,
 ) where
     F: Fn(&syn::Signature, &[syn::Attribute]) -> bool,
 {
+    let scope = FileScope::for_module(items, parent);
     for item in items {
         match item {
             syn::Item::Fn(func) if is_command(&func.sig, &func.attrs) => {
@@ -94,6 +99,7 @@ fn walk_for_commands<F>(
                     &func.sig,
                     &func.attrs,
                     source_file,
+                    &scope,
                 ));
             }
             syn::Item::Impl(impl_block) => {
@@ -104,6 +110,7 @@ fn walk_for_commands<F>(
                                 &method.sig,
                                 &method.attrs,
                                 source_file,
+                                &scope,
                             ));
                         }
                     }
@@ -111,7 +118,7 @@ fn walk_for_commands<F>(
             }
             syn::Item::Mod(module) => {
                 if let Some((_, inner)) = &module.content {
-                    walk_for_commands(inner, is_command, source_file, out);
+                    walk_for_commands(inner, is_command, source_file, &scope, out);
                 }
             }
             _ => {}
@@ -213,10 +220,15 @@ fn parse_command_from_signature(
     sig: &syn::Signature,
     attrs: &[syn::Attribute],
     source_file: &Path,
+    scope: &FileScope,
 ) -> TauriCommand {
     let name = sig.ident.to_string();
-    let args = sig.inputs.iter().filter_map(parse_fn_arg).collect();
-    let return_type = parse_return_type(&sig.output);
+    let args = sig
+        .inputs
+        .iter()
+        .filter_map(|arg| parse_fn_arg(arg, scope))
+        .collect();
+    let return_type = parse_return_type(&sig.output, scope);
     let rename_all = extract_rename_all(attrs);
 
     TauriCommand {
@@ -229,7 +241,7 @@ fn parse_command_from_signature(
 }
 
 /// Parse a function argument
-fn parse_fn_arg(arg: &FnArg) -> Option<CommandArg> {
+fn parse_fn_arg(arg: &FnArg, scope: &FileScope) -> Option<CommandArg> {
     match arg {
         FnArg::Typed(pat_type) => {
             // Extract argument name from pattern
@@ -238,7 +250,7 @@ fn parse_fn_arg(arg: &FnArg) -> Option<CommandArg> {
                 _ => return None,
             };
 
-            let ty = parse_type(&pat_type.ty);
+            let ty = parse_in_scope(&pat_type.ty, &Default::default(), scope);
 
             Some(CommandArg { name, ty })
         }
@@ -247,11 +259,11 @@ fn parse_fn_arg(arg: &FnArg) -> Option<CommandArg> {
 }
 
 /// Parse the return type of a function
-fn parse_return_type(return_type: &ReturnType) -> Option<RustType> {
+fn parse_return_type(return_type: &ReturnType, scope: &FileScope) -> Option<RustType> {
     match return_type {
         ReturnType::Default => None,
         ReturnType::Type(_, ty) => {
-            let rust_type = parse_type(ty);
+            let rust_type = parse_in_scope(ty, &Default::default(), scope);
             match rust_type {
                 RustType::Unit => None,
                 _ => Some(rust_type),

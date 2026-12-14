@@ -50,7 +50,7 @@ impl ModuleResolver {
         for item in items {
             match item {
                 Item::Use(item_use) => {
-                    self.parse_use_tree(&item_use.tree, scope, &mut Vec::new());
+                    Self::parse_use_tree(&item_use.tree, scope, &mut Vec::new());
                 }
                 Item::Struct(s) => {
                     let name = s.ident.to_string();
@@ -94,16 +94,11 @@ impl ModuleResolver {
     }
 
     /// Parse use tree recursively
-    pub(super) fn parse_use_tree(
-        &self,
-        tree: &UseTree,
-        scope: &mut FileScope,
-        prefix: &mut Vec<String>,
-    ) {
+    fn parse_use_tree(tree: &UseTree, scope: &mut FileScope, prefix: &mut Vec<String>) {
         match tree {
             UseTree::Path(path) => {
                 prefix.push(path.ident.to_string());
-                self.parse_use_tree(&path.tree, scope, prefix);
+                Self::parse_use_tree(&path.tree, scope, prefix);
                 prefix.pop();
             }
             UseTree::Name(name) => {
@@ -134,7 +129,7 @@ impl ModuleResolver {
             }
             UseTree::Group(group) => {
                 for item in &group.items {
-                    self.parse_use_tree(item, scope, prefix);
+                    Self::parse_use_tree(item, scope, prefix);
                 }
             }
         }
@@ -157,5 +152,77 @@ impl ModuleResolver {
         }
 
         parts
+    }
+}
+
+impl FileScope {
+    /// Each inline module has its own imports, even when the resolver indexes
+    /// all definitions in the file together.
+    pub(crate) fn for_module(items: &[Item], parent: &Self) -> Self {
+        let mut scope = Self::default();
+        let mut local = std::collections::HashSet::new();
+        for item in items {
+            let ident = match item {
+                Item::Use(u) => {
+                    let mut prefix = Vec::new();
+                    if u.leading_colon.is_some() {
+                        prefix.push(String::new());
+                    }
+                    ModuleResolver::parse_use_tree(&u.tree, &mut scope, &mut prefix);
+                    continue;
+                }
+                Item::Mod(m) => &m.ident,
+                Item::Struct(s) => &s.ident,
+                Item::Enum(e) => &e.ident,
+                Item::Type(t) => &t.ident,
+                _ => continue,
+            };
+            local.insert(ident.to_string());
+        }
+
+        for path in scope
+            .imports
+            .values_mut()
+            .map(|i| &mut i.path)
+            .chain(&mut scope.wildcard_imports)
+        {
+            // `use x::{self as y}` binds y directly to x.
+            if path.len() > 1 && path.last().is_some_and(|s| s == "self") {
+                path.pop();
+            }
+            match path.as_slice() {
+                [root, ..] if root.is_empty() => {
+                    path.remove(0);
+                }
+                [root, ..] if local.contains(root) => path.insert(0, "self".into()),
+                [root, name, tail @ ..] if root == "super" => {
+                    if let Some(binding) = parent.imports.get(name) {
+                        *path = [binding.path.as_slice(), tail].concat();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if scope.wildcard_imports.iter().any(|p| p == &["super"]) {
+            for (name, import) in &parent.imports {
+                scope
+                    .imports
+                    .entry(name.clone())
+                    .or_insert_with(|| import.clone());
+            }
+            scope
+                .wildcard_imports
+                .extend(parent.wildcard_imports.iter().cloned());
+        }
+        // A local declaration always wins over a glob or the extern prelude.
+        for name in local {
+            scope.imports.insert(
+                name.clone(),
+                ImportedType {
+                    path: vec!["self".into(), name],
+                },
+            );
+        }
+        scope
     }
 }

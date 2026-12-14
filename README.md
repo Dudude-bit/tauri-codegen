@@ -172,7 +172,7 @@ Common types from popular crates are mapped automatically:
 
 - **Chrono**: `DateTime`, `NaiveDate`, `NaiveTime` → `string`
 - **Time**: `OffsetDateTime`, `Date` → `string`
-- **Jiff**: `Timestamp`, `ZonedDateTime`, `civil::DateTime` -> `string`
+- **Jiff 1.x**: `jiff::Timestamp`, `jiff::ZonedDateTime`, `jiff::civil::DateTime` → `string` with default Serde serialization
 - **Uuid**: `Uuid` → `string`
 - **Url**: `Url` → `string`
 - **Rust Decimal**: `Decimal` → `string`

@@ -1,8 +1,9 @@
 use crate::known_types::{
-    is_external_number_type, is_external_string_type, is_primitive_type, BYTES_TYPE,
-    JSON_VALUE_TYPE,
+    is_external_number_type, is_primitive_type, BYTES_TYPE, EXTERNAL_STRING_TYPES,
+    JIFF_STRING_TYPES, JSON_VALUE_TYPE,
 };
 use crate::models::RustType;
+use crate::resolver::FileScope;
 use std::collections::HashSet;
 use syn::{GenericArgument, PathArguments, Type};
 
@@ -13,14 +14,27 @@ pub fn parse_type(ty: &Type) -> RustType {
 
 /// Parse a Rust type with known generic parameters from the parent struct/enum
 pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> RustType {
+    parse_in_scope(ty, generic_params, &FileScope::default())
+}
+
+pub(super) fn parse_in_scope(
+    ty: &Type,
+    generic_params: &HashSet<String>,
+    scope: &FileScope,
+) -> RustType {
+    let parse = |ty: &Type| parse_in_scope(ty, generic_params, scope);
     match ty {
         Type::Path(type_path) => {
             if let Some(segment) = type_path.path.segments.last() {
                 let name = segment.ident.to_string();
 
                 // First check if it's a known generic parameter from the context
-                if generic_params.contains(&name) {
+                if type_path.path.get_ident().is_some() && generic_params.contains(&name) {
                     return RustType::Generic(name);
+                }
+
+                if let Some(jiff_name) = jiff_type(&type_path.path, &name, scope) {
+                    return RustType::Primitive(jiff_name);
                 }
 
                 // Check if it's a known primitive type
@@ -35,7 +49,7 @@ pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> R
                 }
 
                 // Check if it's a known external type that serializes to string
-                if is_external_string_type(&name) {
+                if EXTERNAL_STRING_TYPES.contains(&name.as_str()) {
                     return RustType::Primitive(name);
                 }
 
@@ -56,37 +70,28 @@ pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> R
                 match name.as_str() {
                     "Vec" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Vec(Box::new(parse_type_with_context(&inner, generic_params)))
+                            RustType::Vec(Box::new(parse(&inner)))
                         } else {
                             RustType::Unknown("Vec<?>".to_string())
                         }
                     }
                     "Option" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Option(Box::new(parse_type_with_context(
-                                &inner,
-                                generic_params,
-                            )))
+                            RustType::Option(Box::new(parse(&inner)))
                         } else {
                             RustType::Unknown("Option<?>".to_string())
                         }
                     }
                     "Result" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Result(Box::new(parse_type_with_context(
-                                &inner,
-                                generic_params,
-                            )))
+                            RustType::Result(Box::new(parse(&inner)))
                         } else {
                             RustType::Unknown("Result<?>".to_string())
                         }
                     }
                     "Channel" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Channel(Box::new(parse_type_with_context(
-                                &inner,
-                                generic_params,
-                            )))
+                            RustType::Channel(Box::new(parse(&inner)))
                         } else {
                             RustType::Unknown("Channel<?>".to_string())
                         }
@@ -95,8 +100,8 @@ pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> R
                     "HashMap" | "BTreeMap" => {
                         if let Some((key, value)) = extract_two_generics(&segment.arguments) {
                             RustType::HashMap {
-                                key: Box::new(parse_type_with_context(&key, generic_params)),
-                                value: Box::new(parse_type_with_context(&value, generic_params)),
+                                key: Box::new(parse(&key)),
+                                value: Box::new(parse(&value)),
                             }
                         } else {
                             RustType::Unknown("HashMap<?, ?>".to_string())
@@ -109,7 +114,7 @@ pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> R
                     // the leading lifetime argument when extracting the type parameter.
                     "Box" | "Rc" | "Arc" | "Cow" => {
                         if let Some(inner) = extract_first_type_arg(&segment.arguments) {
-                            parse_type_with_context(&inner, generic_params)
+                            parse(&inner)
                         } else {
                             RustType::Unknown(format!("{}<?>", name))
                         }
@@ -133,9 +138,7 @@ pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> R
                                 .args
                                 .iter()
                                 .filter_map(|arg| match arg {
-                                    GenericArgument::Type(ty) => {
-                                        Some(parse_type_with_context(ty, generic_params))
-                                    }
+                                    GenericArgument::Type(ty) => Some(parse(ty)),
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>(),
@@ -157,26 +160,19 @@ pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> R
             if tuple.elems.is_empty() {
                 RustType::Unit
             } else {
-                let types = tuple
-                    .elems
-                    .iter()
-                    .map(|t| parse_type_with_context(t, generic_params))
-                    .collect();
+                let types = tuple.elems.iter().map(parse).collect();
                 RustType::Tuple(types)
             }
         }
 
         Type::Reference(reference) => {
             // For references, we parse the inner type
-            parse_type_with_context(&reference.elem, generic_params)
+            parse(&reference.elem)
         }
 
         Type::Slice(slice) => {
             // Treat slices like Vec
-            RustType::Vec(Box::new(parse_type_with_context(
-                &slice.elem,
-                generic_params,
-            )))
+            RustType::Vec(Box::new(parse(&slice.elem)))
         }
 
         // Unsupported shapes get a dedicated category so the caller can
@@ -189,6 +185,40 @@ pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> R
 
         _ => RustType::Unknown(format!("{:?}", ty)),
     }
+}
+
+fn jiff_type(path: &syn::Path, name: &str, scope: &FileScope) -> Option<String> {
+    if path.get_ident().is_some() {
+        return match scope.imports.get(name).map(|i| i.path.as_slice()) {
+            Some([root, ty]) if root == "jiff" && JIFF_STRING_TYPES.contains(&ty.as_str()) => {
+                Some(ty.clone())
+            }
+            Some([root, module, ty])
+                if root == "jiff"
+                    && module == "civil"
+                    && matches!(ty.as_str(), "DateTime" | "Date" | "Time") =>
+            {
+                Some(ty.clone())
+            }
+            None if JIFF_STRING_TYPES.contains(&name)
+                && scope.wildcard_imports.iter().any(|p| p == &["jiff"]) =>
+            {
+                Some(name.to_owned())
+            }
+            _ => None,
+        };
+    }
+
+    if path.segments.len() != 2 || !JIFF_STRING_TYPES.contains(&name) {
+        return None;
+    }
+    let root = &path.segments.first()?.ident;
+    if path.leading_colon.is_none() {
+        if let Some(import) = scope.imports.get(&root.to_string()) {
+            return (import.path == ["jiff"]).then(|| name.to_owned());
+        }
+    }
+    (root == "jiff").then(|| name.to_owned())
 }
 
 /// Extract a single generic type argument (for Vec<T>, Option<T>)
