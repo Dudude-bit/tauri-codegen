@@ -35,22 +35,56 @@ pub fn parse_expanded_commands(content: &str, source_file: &Path) -> Result<Vec<
     )
 }
 
-// Import resolution needs the full module index, but no function bodies.
+// Import aliases may be declared in files we have not yet seen. Retain
+// candidate signatures and model attributes, without bodies or rustdoc.
 pub(crate) fn retain_bindings(items: &mut Vec<syn::Item>) {
+    fn candidate(attr: &syn::Attribute) -> bool {
+        let path = attr.path();
+        !matches!(attr.meta, syn::Meta::NameValue(_))
+            && !path.is_ident("test")
+            && !path.is_ident("cfg")
+            && !path.is_ident("allow")
+    }
+    fn model(attr: &syn::Attribute) -> bool {
+        attr.path().is_ident("serde") || attr.path().is_ident("ts")
+    }
     items.retain_mut(|item| match item {
-        syn::Item::Struct(_) | syn::Item::Enum(_) | syn::Item::Type(_) => true,
-        syn::Item::Fn(f) if !f.attrs.is_empty() => {
+        syn::Item::Struct(s) => {
+            s.attrs.retain(model);
+            for field in &mut s.fields {
+                field.attrs.retain(model);
+            }
+            true
+        }
+        syn::Item::Enum(e) => {
+            e.attrs.retain(model);
+            for variant in &mut e.variants {
+                variant.attrs.retain(model);
+                for field in &mut variant.fields {
+                    field.attrs.retain(model);
+                }
+            }
+            true
+        }
+        syn::Item::Type(t) => {
+            t.attrs.clear();
+            true
+        }
+        syn::Item::Fn(f) if f.attrs.iter().any(candidate) => {
+            f.attrs.retain(candidate);
             f.block.stmts = Vec::new();
             true
         }
         syn::Item::Impl(block) => {
             block.items.retain_mut(|item| match item {
-                syn::ImplItem::Fn(f) if !f.attrs.is_empty() => {
+                syn::ImplItem::Fn(f) if f.attrs.iter().any(candidate) => {
+                    f.attrs.retain(candidate);
                     f.block.stmts = Vec::new();
                     true
                 }
                 _ => false,
             });
+            block.items.shrink_to_fit();
             !block.items.is_empty()
         }
         syn::Item::Mod(m) => m.content.as_mut().is_some_and(|(_, inner)| {
