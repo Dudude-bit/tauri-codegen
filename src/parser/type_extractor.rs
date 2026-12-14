@@ -44,7 +44,7 @@ pub(super) fn parse_in_scope(
             };
             // Lexically visible declarations win over name-only compatibility
             // mappings such as Value, Channel, Duration and even String.
-            if resolved.starts_with("crate::") {
+            if !crate::known_types::known_origin(resolved) {
                 return custom(args.collect());
             }
             if resolved.starts_with("tauri::") && crate::known_types::is_tauri_special_type(name) {
@@ -82,9 +82,11 @@ pub(super) fn parse_in_scope(
                     (Some(ok), None) => RustType::Result(Box::new(ok)),
                     _ => missing(),
                 },
-                "Channel" => args
-                    .next()
-                    .map_or_else(missing, |ty| RustType::Channel(Box::new(ty))),
+                "Channel" => RustType::Channel(Box::new(
+                    args.next()
+                        .unwrap_or_else(|| RustType::Primitive(JSON_VALUE_TYPE.into())),
+                )),
+                "PhantomData" => RustType::Primitive("PhantomData".into()),
                 "HashMap" | "BTreeMap" => match (args.next(), args.next()) {
                     (Some(key), Some(value)) => RustType::HashMap {
                         key: Box::new(key),

@@ -191,3 +191,165 @@ fn transparent_aliases_forward_bound_types_to_injected_arguments_and_results() {
     );
     assert!(!types.contains("Runtime"), "{types}");
 }
+
+#[test]
+fn a_channel_with_tauris_default_payload_is_still_a_channel() {
+    let (types, commands) = generate(
+        r#"
+        use tauri::ipc::Channel;
+        #[tauri::command] fn subscribe(ch: Channel) {}
+    "#,
+    );
+    assert!(
+        types.contains("SubscribeChChannelType = unknown;"),
+        "{types}"
+    );
+    assert!(
+        commands.contains("subscribe(ch: Channel<unknown>)"),
+        "{commands}"
+    );
+}
+
+#[test]
+fn tagged_unit_and_map_payloads_include_the_tag_in_their_object_shape() {
+    let (types, _) = generate(
+        r#"
+        #[serde(tag = "kind")]
+        enum Payload { Count(std::collections::HashMap<String, u32>), Empty(()) }
+        #[tauri::command] fn get() -> Payload { todo!() }
+    "#,
+    );
+    assert!(
+        types.contains(r#"{ kind: "Count" } & Record<string, number | "Count">"#),
+        "{types}"
+    );
+    assert!(types.contains(r#"| { kind: "Empty" };"#), "{types}");
+}
+
+#[test]
+fn phantom_markers_are_ignored_on_transparent_models() {
+    let (types, _) = generate(
+        r#"
+        use std::marker::PhantomData;
+        #[serde(transparent)] struct Id<T>(u32, std::marker::PhantomData<T>);
+        #[serde(transparent)] struct Name<T> { marker: PhantomData<T>, text: String }
+        #[tauri::command] fn get() -> (Id<bool>, Name<u32>) { todo!() }
+    "#,
+    );
+    assert!(types.contains("type Id<T> = number;"), "{types}");
+    assert!(types.contains("type Name<T> = string;"), "{types}");
+}
+
+#[test]
+fn conditional_tuple_elements_can_be_omitted_without_a_null_placeholder() {
+    let (types, _) = generate(
+        r#"
+        pub struct Row(u32, #[serde(skip_serializing_if = "Option::is_none")] Option<String>);
+        pub enum Event {
+            Row(u32, #[serde(skip_serializing_if = "Option::is_none")] Option<String>, bool)
+        }
+        #[tauri::command] fn get() -> (Row, Event) { todo!() }
+    "#,
+    );
+    assert!(
+        types.contains("type Row = [number, ...([] | [string])];"),
+        "{types}"
+    );
+    assert!(
+        types.contains("{ Row: [number, ...([] | [string]), boolean] }"),
+        "{types}"
+    );
+}
+
+#[test]
+fn separate_directional_renames_keep_the_serialized_name() {
+    let (types, _) = generate(
+        r#"
+        #[serde(rename_all(serialize = "camelCase"), rename_all(deserialize = "snake_case"))]
+        struct Row {
+            #[serde(rename(serialize = "out"))] #[serde(rename(deserialize = "in"))] id: u32,
+            other_key: String,
+        }
+        #[tauri::command] fn get() -> Row { todo!() }
+    "#,
+    );
+    assert!(
+        types.contains("out: number;") && types.contains("otherKey: string;"),
+        "{types}"
+    );
+}
+
+#[test]
+fn aliases_are_expanded_before_optional_and_flatten_rules() {
+    let (types, _) = generate(
+        r#"
+        type Maybe<T> = Option<T>;
+        type Key = String;
+        struct Details { age: u32 }
+        struct Info {
+            name: String,
+            #[serde(skip_serializing_if="Option::is_none")] count: Maybe<u32>,
+            #[ts(optional)] active: Maybe<bool>,
+            #[serde(default)] note: Maybe<String>,
+            #[serde(flatten)] info: Maybe<Details>,
+        }
+        struct Meta { desc: String, #[serde(flatten)] extra: std::collections::HashMap<Key, u32> }
+        #[tauri::command] fn get() -> (Info, Meta) { todo!() }
+    "#,
+    );
+    for expected in [
+        "count?: number;",
+        "active?: boolean;",
+        "note?: Maybe<string>;",
+        "& Partial<Details>",
+        "Record<string, number | string>",
+    ] {
+        assert!(types.contains(expected), "missing {expected} in {types}");
+    }
+}
+
+#[test]
+fn a_skipped_field_in_a_newtype_struct_is_still_the_serialized_value() {
+    let (types, _) = generate(
+        r#"
+        struct Token(#[serde(skip)] String);
+        #[tauri::command] fn get() -> Token { todo!() }
+    "#,
+    );
+    assert!(types.contains("type Token = string;"), "{types}");
+}
+
+#[test]
+fn recursive_string_maps_use_valid_index_signatures() {
+    let (types, _) = generate(
+        r#"
+        #[serde(untagged)] enum Val { Text(String), Items(std::collections::BTreeMap<String,Val>) }
+        #[tauri::command] fn read() -> Val {todo!()}
+    "#,
+    );
+    assert!(types.contains("{ [key: string]: Val }"), "{types}");
+}
+
+#[test]
+fn imports_are_limited_to_types_that_survive_rendering() {
+    let p = Project::with_source(
+        r#"
+        struct User { name: String }
+        #[tauri::command] fn get() -> ext::External<tauri::ipc::Channel<User>> { todo!() }
+    "#,
+    );
+    let result = run_generate_ok(&p);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("External"));
+    let commands = fs::read_to_string(p.commands_out).unwrap();
+    assert!(commands.contains("Promise<unknown>"), "{commands}");
+    assert!(
+        !commands.contains("User") && !commands.contains("Channel"),
+        "{commands}"
+    );
+    assert!(!fs::read_to_string(p.types_out)
+        .unwrap()
+        .contains("interface User"));
+    let (_, commands) = generate("struct Orphan;");
+    assert!(!commands.contains("invoke"), "{commands}");
+    assert!(commands.contains("export {};"), "{commands}");
+}

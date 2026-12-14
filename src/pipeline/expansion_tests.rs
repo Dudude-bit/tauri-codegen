@@ -64,3 +64,19 @@ fn a_macro_cannot_hide_a_duplicate_wire_command() {
         .check_duplicate_command_names(&commands)
         .is_err());
 }
+
+#[test]
+fn expansion_can_disambiguate_conditional_declarations() {
+    let (commands, resolver) = parse(
+        r#"#[cfg(windows)] struct User { id: String }
+           #[cfg(unix)] struct User { name: String }
+           #[tauri::command] fn get() -> User { todo!() }"#,
+        r#"struct User { name: String }
+           fn get() -> User { todo!() }
+           pub use __cmd__get;"#,
+    );
+    let models =
+        collect::collect_reachable_types(&commands, &resolver, None, &Diagnostics::default());
+    assert!(models.conflicts.is_empty());
+    assert_eq!(models.structs[0].fields[0].name, "name");
+}

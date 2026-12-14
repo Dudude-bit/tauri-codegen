@@ -18,10 +18,11 @@ pub fn generate_commands_file(
     ctx: &GeneratorContext,
 ) -> String {
     let mut output = String::from(HEADER);
-    let channel = commands
-        .iter()
-        .flat_map(TauriCommand::types)
-        .any(RustType::uses_channel);
+    if commands.is_empty() {
+        output.push_str("export {};\n");
+        return output;
+    }
+    let (types, channel) = collect_used_types(commands, ctx);
     output.push_str("import { invoke");
     if channel {
         output.push_str(", ");
@@ -29,7 +30,7 @@ pub fn generate_commands_file(
     }
     output.push_str(" } from \"@tauri-apps/api/core\";\n");
 
-    let mut imports: Vec<_> = collect_used_types(commands, ctx).into_iter().collect();
+    let mut imports: Vec<_> = types.into_iter().collect();
     if !imports.is_empty() {
         imports.sort();
         let path = calculate_relative_import(types_file_path, commands_file_path);
@@ -78,17 +79,30 @@ pub fn collect_channel_type_aliases(
     aliases
 }
 
-fn collect_used_types(commands: &[TauriCommand], ctx: &GeneratorContext) -> HashSet<String> {
+fn collect_used_types(
+    commands: &[TauriCommand],
+    ctx: &GeneratorContext,
+) -> (HashSet<String>, bool) {
     let mut types = HashSet::new();
+    let mut channel = false;
     for ty in commands.iter().flat_map(TauriCommand::types) {
-        crate::models::walk_custom_type_names(ty, &mut |name| {
-            let simple = simple_name(name);
-            if ctx.resolved(name) {
-                types.insert(ctx.format_type_name(simple));
+        ty.walk_while(&mut |ty| {
+            if !ctx.emits(ty) {
+                return false;
             }
+            match ty {
+                RustType::Channel(_) => channel = true,
+                RustType::Custom { name, .. }
+                    if ctx.resolved(name) && name != crate::known_types::SERIALIZED_RESULT =>
+                {
+                    types.insert(ctx.format_type_name(simple_name(name)));
+                }
+                _ => {}
+            }
+            true
         });
     }
-    types
+    (types, channel)
 }
 
 pub(super) fn function_name(cmd: &TauriCommand, ctx: &GeneratorContext) -> String {

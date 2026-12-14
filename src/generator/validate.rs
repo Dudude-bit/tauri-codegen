@@ -121,7 +121,7 @@ impl GeneratorContext {
                     "Conflicting parameter '{param}' or key '{key}' in '{name}'"
                 );
                 if let RustType::Channel(inner) = &arg.ty {
-                    ctx.channel_in_alias |= inner.uses_channel();
+                    ctx.channel_in_alias |= ctx.uses_channel(inner);
                 }
             }
         }

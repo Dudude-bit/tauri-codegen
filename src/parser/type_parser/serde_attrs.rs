@@ -37,11 +37,11 @@ impl Attrs {
                 if ts {
                     parsed.optional |= path.is_ident("optional");
                 } else if path.is_ident("rename") {
-                    parsed.rename = value(&meta);
+                    merge_rename(&mut parsed.rename, &meta);
                 } else if path.is_ident("rename_all") {
-                    parsed.rename_all = value(&meta);
+                    merge_rename(&mut parsed.rename_all, &meta);
                 } else if path.is_ident("rename_all_fields") {
-                    parsed.rename_all_fields = value(&meta);
+                    merge_rename(&mut parsed.rename_all_fields, &meta);
                 } else if path.is_ident("tag") {
                     parsed.tag = value(&meta);
                 } else if path.is_ident("content") {
@@ -102,7 +102,8 @@ impl Attrs {
     ) -> (RustType, bool) {
         let ty = self.wire_type(ty);
         let option = matches!(&ty, RustType::Option(_));
-        if self.optional && !option {
+        let alias = matches!(&ty, RustType::Custom { .. });
+        if self.optional && !option && !alias {
             warnings.push(format!(
                 "field '{field}': #[ts(optional)] is only valid on Option<T> fields, ignoring"
             ));
@@ -111,13 +112,13 @@ impl Attrs {
             .skip_if
             .as_deref()
             .is_some_and(|s| s.ends_with("::is_none"));
-        if option && (self.optional || omit_none) {
+        if (option || alias) && (self.optional || omit_none) {
             return (ty, true);
         }
         let optional = self.default || container_default || self.skip_if.is_some();
         // The outer Option is consumed by the '?' marker. A defaulted
         // Option<T> may also be present with a JSON null value.
-        if optional && option && !self.flatten {
+        if optional && (option || alias) && !self.flatten {
             (RustType::Option(Box::new(ty)), true)
         } else {
             (ty, optional)
@@ -125,17 +126,23 @@ impl Attrs {
     }
 }
 
-fn value(meta: &Meta) -> Option<String> {
+fn merge_rename(target: &mut Option<String>, meta: &Meta) {
     if let Meta::List(list) = meta {
-        let items = list
-            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            .ok()?;
-        return items
-            .iter()
-            .find(|m| m.path().is_ident("serialize"))
-            .or_else(|| items.iter().find(|m| m.path().is_ident("deserialize")))
-            .and_then(value);
+        if let Ok(items) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+            for item in items {
+                if item.path().is_ident("serialize")
+                    || (target.is_none() && item.path().is_ident("deserialize"))
+                {
+                    *target = value(&item);
+                }
+            }
+        }
+    } else {
+        *target = value(meta);
     }
+}
+
+fn value(meta: &Meta) -> Option<String> {
     let Meta::NameValue(nv) = meta else {
         return None;
     };

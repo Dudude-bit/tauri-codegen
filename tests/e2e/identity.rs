@@ -128,3 +128,151 @@ fn diagnostics_are_stable_and_only_include_reachable_types() {
         "{warnings}"
     );
 }
+
+#[test]
+fn external_types_with_framework_names_are_not_injected() {
+    let (_, commands, warnings) = outputs(
+        r#"
+        #[tauri::command]
+        fn store(user: domain::State, win: other::Window, date: other::Date, app: app::AppHandle, events: user::Channel<u8>) {}
+    "#,
+    );
+    assert!(
+        commands.contains(
+            "store(user: unknown, win: unknown, date: unknown, app: unknown, events: unknown)"
+        ),
+        "{commands}"
+    );
+    for name in [
+        "domain::State",
+        "other::Window",
+        "other::Date",
+        "app::AppHandle",
+        "user::Channel",
+    ] {
+        assert!(warnings.contains(name), "{warnings}");
+    }
+}
+
+#[test]
+fn only_root_main_and_lib_files_are_crate_roots() {
+    let p = Project::with_source(
+        r#"
+        pub mod api;
+        #[tauri::command] fn f() -> (api::main::User, api::lib::Info) { todo!() }
+    "#,
+    );
+    p.add_source("api/mod.rs", "pub mod main; pub mod lib;");
+    p.add_source("api/main.rs", "pub struct User { pub name: String }");
+    p.add_source("api/lib.rs", "pub struct Info { pub id: i32 }");
+    let result = run_generate_ok(&p);
+    assert!(
+        result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let commands = fs::read_to_string(&p.commands_out).unwrap();
+    assert!(commands.contains("Promise<[User, Info]>"), "{commands}");
+}
+
+#[test]
+fn competing_cfg_definitions_are_never_chosen_by_source_order() {
+    let p = Project::with_source(
+        r#"
+        #[cfg(target_os = "windows")] struct User { id: String }
+        #[cfg(not(target_os = "windows"))] struct User { name: String }
+        #[tauri::command] fn get() -> User { todo!() }
+    "#,
+    );
+    fs::write(&p.types_out, "previous").unwrap();
+    let result = run_generate_err(&p);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("User"));
+    assert_eq!(fs::read_to_string(p.types_out).unwrap(), "previous");
+    assert!(!p.commands_out.exists());
+}
+
+#[test]
+fn absolute_external_paths_cannot_be_resolved_as_local_modules() {
+    let (types, commands, warnings) = outputs(
+        r#"
+        mod semver { pub struct Version { pub local: bool } }
+        #[tauri::command] fn get() -> (::semver::Version, crate::semver::Version) { todo!() }
+    "#,
+    );
+    assert!(types.contains("local: boolean"), "{types}");
+    assert!(
+        commands.contains("Promise<[unknown, Version]>"),
+        "{commands}"
+    );
+    assert!(warnings.contains("semver::Version"), "{warnings}");
+}
+
+#[test]
+fn globs_only_import_names_visible_to_the_requesting_module() {
+    let (types, commands, warnings) = outputs(
+        r#"
+        mod old { pub struct User { pub retired: bool } }
+        mod a { struct String { secret: bool } use crate::old::User; use tauri::State; }
+        mod b { pub(super) struct User { pub id: u32 } pub(crate) struct State { pub flag: bool } }
+        use a::*;
+        use b::*;
+        struct Local { name: String }
+        mod api {
+            use super::*;
+            #[tauri::command] fn list(state: State) -> (String, User, Local) { todo!() }
+        }
+    "#,
+    );
+    assert!(warnings.is_empty(), "{warnings}");
+    assert!(
+        commands.contains("list(state: State): Promise<[string, User, Local]>"),
+        "{commands}"
+    );
+    assert!(
+        types.contains("id: number") && types.contains("name: string"),
+        "{types}"
+    );
+    assert!(
+        !types.contains("retired") && !types.contains("secret"),
+        "{types}"
+    );
+}
+
+#[test]
+fn external_globs_do_not_authorize_a_global_fallback_to_private_sibling_types() {
+    let (types, commands, warnings) = outputs(
+        r#"
+        mod old { pub struct User { pub retired: bool } }
+        use sdk::v2::*;
+        #[tauri::command] fn current() -> User { todo!() }
+    "#,
+    );
+    assert!(warnings.contains("User"), "{warnings}");
+    assert!(commands.contains("Promise<unknown>"), "{commands}");
+    assert!(!types.contains("retired"), "{types}");
+}
+
+#[test]
+fn distinct_aliases_follow_the_same_model_inside_nested_fields() {
+    let (types, commands, _) = outputs(
+        r#"
+        mod old {
+            pub struct User { pub id: u32 }
+            pub struct Payload { pub owner: User }
+        }
+        mod new {
+            pub struct User { pub id: String }
+            pub struct Payload { pub owner: User }
+        }
+        use old::{User as OldUser, Payload as OldPayload};
+        use new::{User as NewUser, Payload as NewPayload};
+        #[tauri::command] fn get(a: OldUser, b: NewUser) -> (OldPayload, NewPayload) {todo!()}
+    "#,
+    );
+    assert!(types.contains("OldPayload {\n  owner: OldUser;"), "{types}");
+    assert!(types.contains("NewPayload {\n  owner: NewUser;"), "{types}");
+    assert!(
+        commands.contains("Promise<[OldPayload, NewPayload]>"),
+        "{commands}"
+    );
+}

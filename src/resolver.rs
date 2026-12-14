@@ -15,7 +15,7 @@ pub(crate) use type_paths::TypeScope;
 
 use crate::models::{RustType, RustTypeAlias};
 use crate::utils::simple_name;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::parser::type_parser::{Definition, ModelInfo};
@@ -73,11 +73,45 @@ pub struct ImportedType {
 #[derive(Debug, Default)]
 pub struct ModuleResolver {
     definitions: HashMap<String, Vec<(String, Definition)>>,
-    duplicate_imports: HashSet<String>,
     pub(crate) details: HashMap<String, ModelInfo>,
-    scopes: HashMap<String, (PathBuf, FileScope)>,
+    scopes: HashMap<String, ModuleScope>,
     files: HashMap<PathBuf, FileScope>,
     type_definitions: HashMap<String, Vec<PathBuf>>,
+}
+
+#[derive(Debug, Default)]
+struct ModuleScope {
+    file: PathBuf,
+    names: HashMap<String, (Access, Origin)>,
+    globs: Vec<(Access, ModulePath)>,
+}
+
+#[derive(Debug)]
+enum Origin {
+    Local,
+    Import(ModulePath),
+    Ambiguous,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Access {
+    Public,
+    Private,
+    Restricted(String),
+}
+
+impl Access {
+    fn allows(&self, module: &str, caller: &str) -> bool {
+        let boundary = match self {
+            Self::Public => return true,
+            Self::Private => module,
+            Self::Restricted(path) => path.as_str(),
+        };
+        caller == boundary
+            || caller
+                .strip_prefix(boundary)
+                .is_some_and(|rest| rest.starts_with("::"))
+    }
 }
 
 pub(crate) struct Binding<'a> {
@@ -124,6 +158,9 @@ impl ModuleResolver {
         path: &str,
         from: &Path,
     ) -> Result<Option<Binding<'_>>, Vec<PathBuf>> {
+        if path.starts_with("::") {
+            return Ok(None);
+        }
         let scope = self.type_scope(from);
         let parts: Vec<_> = path.split("::").map(str::to_owned).collect();
         let canonical = match self.canonical_name(path)? {
@@ -152,15 +189,23 @@ impl ModuleResolver {
                 definition: Some(def),
             }
         }
-        if let Some(found) = choices.iter().find(|(key, _)| key == resolved) {
-            return Ok(Some(binding(found)));
+        let exact = |path: &str| {
+            let mut matches = choices.iter().filter(|(key, _)| key == path);
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err(choices
+                    .iter()
+                    .filter(|(key, _)| key == path)
+                    .map(|(_, def)| def.source().to_path_buf())
+                    .collect());
+            }
+            Ok(first.map(binding))
+        };
+        if let Some(found) = exact(resolved)? {
+            return Ok(Some(found));
         }
         if resolved.contains("::") {
-            let candidate = format!("crate::{resolved}");
-            return Ok(choices
-                .iter()
-                .find(|(key, _)| key == &candidate)
-                .map(binding));
+            return exact(&format!("crate::{resolved}"));
         }
         if let [only] = choices.as_slice() {
             return Ok(Some(binding(only)));
@@ -171,8 +216,8 @@ impl ModuleResolver {
             let relative = self
                 .normalize_relative_path(&parts, &current.module_path)
                 .join("::");
-            if let Some(found) = choices.iter().find(|(key, _)| key == &relative) {
-                return Ok(Some(binding(found)));
+            if let Some(found) = exact(&relative)? {
+                return Ok(Some(found));
             }
             let mut siblings = choices.iter().filter(|(_, def)| {
                 self.file_scope(def.source())
@@ -216,19 +261,24 @@ impl ModuleResolver {
 
     /// Follow type aliases to their final base name. A cycle has no target.
     pub fn resolve_alias_target(&self, name: &str, from_file: &Path) -> Option<String> {
-        let ty = self.expand_alias(&RustType::custom(name), from_file)?;
-        let name = match &ty {
-            RustType::Custom { name, .. } | RustType::Primitive(name) | RustType::Generic(name) => {
-                simple_name(name)
+        let mut visited = std::collections::HashSet::new();
+        let mut target = name;
+        let mut file = from_file;
+        while let Some(binding) = self.lookup(target, file).ok()? {
+            if !matches!(binding.definition, Some(Definition::Alias(_))) {
+                break;
             }
-            RustType::Vec(_) => "Vec",
-            RustType::Option(_) => "Option",
-            RustType::Result(_) => "Result",
-            RustType::HashMap { .. } => "HashMap",
-            RustType::Channel(_) => "Channel",
-            _ => return None,
-        };
-        Some(name.into())
+            if !visited.insert(binding.key) {
+                return None;
+            }
+            target = self
+                .details
+                .get(binding.key)?
+                .rust_alias_target
+                .as_deref()?;
+            file = binding.file;
+        }
+        (!visited.is_empty()).then(|| simple_name(target).to_owned())
     }
 }
 

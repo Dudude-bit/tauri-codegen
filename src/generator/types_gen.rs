@@ -21,17 +21,17 @@ pub fn generate_types_file(
         || ctx
             .info
             .values()
-            .any(|model| model.defaults.values().any(RustType::uses_channel))
+            .any(|model| model.defaults.values().any(|ty| ctx.uses_channel(ty)))
         || structs
             .iter()
             .flat_map(|s| &s.fields)
-            .any(|f| f.ty.uses_channel())
-        || aliases.iter().any(|a| a.target.uses_channel());
+            .any(|f| ctx.uses_channel(&f.ty))
+        || aliases.iter().any(|a| ctx.uses_channel(&a.target));
     for e in enums {
         if channel {
             break;
         }
-        e.visit_types(|ty| channel |= ty.uses_channel());
+        e.visit_types(|ty| channel |= ctx.uses_channel(ty));
     }
     if channel {
         output.push_str(&format!(
@@ -75,36 +75,32 @@ fn declaration(name: &str, generics: &[String], ctx: &GeneratorContext) -> Strin
     format!("{name}<{}>", params.join(", "))
 }
 
-fn render_field(field: &StructField, ctx: &GeneratorContext) -> (String, String) {
-    let ty = match &field.ty {
-        RustType::Option(inner) if field.use_optional => inner.as_ref(),
-        other => other,
-    };
-    let marker = if field.use_optional { "?" } else { "" };
-    let value = rust_to_typescript(ty, ctx);
-    (format!("{}{marker}: {value}", property(&field.name)), value)
-}
-
-fn flatten(field: &StructField, ctx: &GeneratorContext) -> String {
-    let (ty, partial) = match &field.ty {
-        RustType::Option(inner) => (inner.as_ref(), true),
-        ty => (ty, field.use_optional),
-    };
-    if let RustType::Custom { name, .. } = ty {
-        let simple = crate::utils::simple_name(name);
-        if ctx.is_enum(simple) {
-            crate::diagnostics::warn(format!(
-                "#[serde(flatten)] on field '{}' targets enum '{simple}'. Only variants that serialize as a map can be flattened.",
-                field.name
-            ));
+fn element(ty: &RustType, optional: bool, ctx: &GeneratorContext) -> (String, bool) {
+    if optional {
+        match ty {
+            RustType::Option(inner) => return (rust_to_typescript(inner, ctx), true),
+            RustType::Custom { name, .. } => {
+                if let Some(RustType::Option(inner)) = ctx.expand_alias(ty) {
+                    return (rust_to_typescript(&inner, ctx), true);
+                }
+                crate::diagnostics::warn(format!(
+                    "Expected Option<T> for optional field of type '{name}', ignoring"
+                ));
+                return (rust_to_typescript(ty, ctx), false);
+            }
+            _ => {}
         }
     }
-    let value = rust_to_typescript(ty, ctx);
-    if partial {
-        format!("{}<{value}>", ctx.builtin("Partial"))
-    } else {
-        value
-    }
+    (rust_to_typescript(ty, ctx), optional)
+}
+
+fn string_map(ty: &RustType, ctx: &GeneratorContext) -> Option<String> {
+    let RustType::HashMap { key, value } = ty else {
+        return None;
+    };
+    let resolved = ctx.expand_alias(key);
+    let key = resolved.as_ref().unwrap_or(key);
+    (rust_to_typescript(key, ctx) == "string").then(|| rust_to_typescript(value, ctx))
 }
 
 fn object(
@@ -122,26 +118,41 @@ fn object(
     let mut parts = Vec::new();
     for field in fields {
         if !field.is_flatten {
-            let (prop, value) = render_field(field, ctx);
-            props.push(prop);
+            let (value, optional) = element(&field.ty, field.use_optional, ctx);
+            let marker = if optional { "?" } else { "" };
+            props.push(format!("{}{marker}: {value}", property(&field.name)));
             fixed.push(value);
-            if field.use_optional {
+            if optional {
                 fixed.push("undefined".into());
             }
             continue;
         }
-        let ty = match &field.ty {
-            RustType::Option(inner) => inner.as_ref(),
-            other => other,
+        let outer = ctx.expand_alias(&field.ty);
+        let (ty, partial) = match outer.as_ref().unwrap_or(&field.ty) {
+            RustType::Option(inner) => (inner.as_ref(), true),
+            other => (other, field.use_optional),
         };
-        let expanded = ctx.expand_alias(ty);
-        if let RustType::HashMap { key, value } = expanded.as_ref().unwrap_or(ty) {
-            if rust_to_typescript(key, ctx) == "string" {
-                maps.push(rust_to_typescript(value, ctx));
-                continue;
+        let inner = ctx.expand_alias(ty);
+        let ty = inner.as_ref().unwrap_or(ty);
+        if let Some(value) = string_map(ty, ctx) {
+            maps.push(value);
+            continue;
+        }
+        if let RustType::Custom { name, .. } = ty {
+            let simple = crate::utils::simple_name(name);
+            if ctx.is_enum(simple) {
+                crate::diagnostics::warn(format!(
+                    "#[serde(flatten)] on field '{}' targets enum '{simple}'. Only variants that serialize as a map can be flattened.",
+                    field.name
+                ));
             }
         }
-        parts.push(flatten(field, ctx));
+        let value = rust_to_typescript(ty, ctx);
+        parts.push(if partial {
+            format!("{}<{value}>", ctx.builtin("Partial"))
+        } else {
+            value
+        });
     }
     // TypeScript's string index signature also covers the non-flattened
     // fields. Include their types so valid payloads such as { id: 1 } work.
@@ -176,8 +187,19 @@ fn object(
     parts.join(" & ")
 }
 
-fn tuple<'a>(types: impl Iterator<Item = &'a RustType>, ctx: &GeneratorContext) -> String {
-    let fields: Vec<_> = types.map(|ty| rust_to_typescript(ty, ctx)).collect();
+fn tuple<'a>(types: impl Iterator<Item = (&'a RustType, bool)>, ctx: &GeneratorContext) -> String {
+    // A missing element shifts every following position. A tuple spread
+    // can also represent omissions before a required element.
+    let fields: Vec<_> = types
+        .map(|(ty, optional)| {
+            let (value, optional) = element(ty, optional, ctx);
+            if optional {
+                format!("...([] | [{value}])")
+            } else {
+                value
+            }
+        })
+        .collect();
     format!("[{}]", fields.join(", "))
 }
 
@@ -186,7 +208,7 @@ fn generate_interface(s: &RustStruct, ctx: &GeneratorContext) -> String {
     let body = match s.shape {
         StructShape::Unit => "null".into(),
         StructShape::Newtype if s.fields.len() == 1 => rust_to_typescript(&s.fields[0].ty, ctx),
-        StructShape::Tuple => tuple(s.fields.iter().map(|f| &f.ty), ctx),
+        StructShape::Tuple => tuple(s.fields.iter().map(|f| (&f.ty, f.use_optional)), ctx),
         _ => {
             let tag = ctx
                 .info
@@ -217,7 +239,13 @@ fn generate_enum_type(e: &RustEnum, ctx: &GeneratorContext) -> String {
             &e.representation
         };
         out.push_str("\n  | ");
-        out.push_str(&generate_variant(variant, repr, ctx));
+        let options = info.and_then(|m| m.tuple_options.get(&index));
+        out.push_str(&generate_variant(
+            variant,
+            repr,
+            options.map(Vec::as_slice),
+            ctx,
+        ));
     }
     out.push_str(";\n");
     out
@@ -226,6 +254,7 @@ fn generate_enum_type(e: &RustEnum, ctx: &GeneratorContext) -> String {
 fn generate_variant(
     variant: &EnumVariant,
     repr: &EnumRepresentation,
+    options: Option<&[bool]>,
     ctx: &GeneratorContext,
 ) -> String {
     let value = literal(&variant.name);
@@ -235,9 +264,20 @@ fn generate_variant(
         return match &variant.data {
             VariantData::Unit => format!("{{ {tag} }}"),
             VariantData::Struct(fields) => object(fields, Some(tag), false, ctx),
-            VariantData::Tuple(types) if types.len() == 1 => {
-                let inner = rust_to_typescript(&types[0], ctx);
-                format!("({{ {tag} }} & {inner})")
+            VariantData::Tuple(types) if types.len() == 1 && options.is_none() => {
+                let expanded = ctx.expand_alias(&types[0]);
+                let ty = expanded.as_ref().unwrap_or(&types[0]);
+                if matches!(ty, RustType::Unit) {
+                    format!("{{ {tag} }}")
+                } else if let Some(item) = string_map(ty, ctx) {
+                    format!(
+                        "({{ {tag} }} & {}<string, {item} | {value}>)",
+                        ctx.builtin("Record")
+                    )
+                } else {
+                    let inner = rust_to_typescript(ty, ctx);
+                    format!("({{ {tag} }} & {inner})")
+                }
             }
             VariantData::Tuple(_) => {
                 crate::diagnostics::warn(format!(
@@ -250,8 +290,16 @@ fn generate_variant(
     let payload = match &variant.data {
         VariantData::Unit => None,
         VariantData::Struct(fields) => Some(object(fields, None, false, ctx)),
-        VariantData::Tuple(types) if types.len() == 1 => Some(rust_to_typescript(&types[0], ctx)),
-        VariantData::Tuple(types) => Some(tuple(types.iter(), ctx)),
+        VariantData::Tuple(types) if types.len() == 1 && options.is_none() => {
+            Some(rust_to_typescript(&types[0], ctx))
+        }
+        VariantData::Tuple(types) => Some(tuple(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| (ty, options.is_some_and(|flags| flags[i]))),
+            ctx,
+        )),
     };
     match repr {
         EnumRepresentation::External => match payload {

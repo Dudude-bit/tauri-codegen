@@ -99,6 +99,24 @@ impl GeneratorContext {
         !self.unresolved.contains(path) && self.is_custom_type(crate::utils::simple_name(path))
     }
 
+    fn emits(&self, ty: &RustType) -> bool {
+        match ty {
+            RustType::Custom { name, .. } => {
+                !self.strict || name == crate::known_types::SERIALIZED_RESULT || self.resolved(name)
+            }
+            _ => true,
+        }
+    }
+
+    fn uses_channel(&self, ty: &RustType) -> bool {
+        let mut found = false;
+        ty.walk_while(&mut |ty| {
+            found |= matches!(ty, RustType::Channel(_));
+            !found && self.emits(ty)
+        });
+        found
+    }
+
     fn generic_name(&self, name: &str) -> String {
         self.generic_names
             .get(name)

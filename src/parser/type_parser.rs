@@ -99,7 +99,9 @@ pub(crate) struct ModelInfo {
     pub warnings: Vec<String>,
     pub defaults: std::collections::BTreeMap<String, crate::models::RustType>,
     pub tag: Option<(String, String)>,
+    pub rust_alias_target: Option<String>,
     pub untagged: HashSet<usize>,
+    pub tuple_options: std::collections::HashMap<usize, Vec<bool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +120,11 @@ impl Definition {
         }
     }
 
-    pub(crate) fn bind_self(&mut self, key: &str) {
+    pub(crate) fn bind_references(
+        &mut self,
+        key: &str,
+        renamed: &std::collections::HashMap<String, String>,
+    ) {
         use crate::models::RustType;
         let name = self.name().to_owned();
         let generics = self.generics().to_owned();
@@ -127,6 +133,8 @@ impl Definition {
                 if path == "Self" {
                     *args = generics.iter().cloned().map(RustType::Generic).collect();
                     path.clone_from(&name);
+                } else if let Some(export) = renamed.get(path) {
+                    path.clone_from(export);
                 } else if path == key {
                     path.clone_from(&name);
                 }
@@ -147,7 +155,7 @@ impl Definition {
                     }
                 }
             }
-            Self::Alias(_) => {}
+            Self::Alias(a) => a.target.rewrite(&mut bind),
         }
     }
 
@@ -294,6 +302,15 @@ fn parse_alias(
     info: &mut ModelInfo,
 ) -> RustTypeAlias {
     let (generics, params) = generics(&item.generics, scope, info);
+    // Preserve the declared Rust target for resolve_alias_target. The wire
+    // representation erases wrappers and merges collection implementations.
+    let mut target = item.ty.as_ref();
+    while let syn::Type::Reference(reference) = target {
+        target = &reference.elem;
+    }
+    if let syn::Type::Path(path) = target {
+        info.rust_alias_target = scope.resolve(&path.path);
+    }
     RustTypeAlias {
         name: crate::utils::rust_name(&item.ident),
         generics,
@@ -336,27 +353,42 @@ fn has_serde_variant_attrs(item: &ItemEnum) -> bool {
 fn parse_fields(
     fields: &Fields,
     rule: Option<&str>,
-    default: bool,
+    container: Option<&Attrs>,
     params: &HashSet<String>,
     scope: &TypeScope<'_>,
     info: &mut ModelInfo,
 ) -> Vec<StructField> {
+    let newtype = matches!(fields, Fields::Unnamed(t) if t.unnamed.len() == 1);
+    let default = container.is_some_and(|c| c.default);
     fields
         .iter()
         .enumerate()
         .filter_map(|(index, field)| {
             let mut attrs = Attrs::parse(&field.attrs);
             attrs.resolve_adapter(scope);
-            if attrs.skip {
+            // Serde always serializes the inner value of a newtype struct.
+            // A skipped field in a newtype *variant* turns it into a unit.
+            if attrs.skip && !(newtype && container.is_some()) {
                 return None;
             }
             let ty = parse_in_scope(&field.ty, params, scope);
+            if container.is_some_and(|c| c.transparent)
+                && matches!(&ty, crate::models::RustType::Primitive(name) if name == "PhantomData")
+            {
+                return None;
+            }
             let Some(ident) = &field.ident else {
+                let name = index.to_string();
+                let (ty, use_optional) = if newtype {
+                    (attrs.wire_type(ty), false)
+                } else {
+                    attrs.field_type(ty, default, &name, &mut info.warnings)
+                };
                 return Some(StructField {
-                    name: index.to_string(),
-                    ty: attrs.wire_type(ty),
+                    name,
+                    ty,
                     has_explicit_rename: false,
-                    use_optional: false,
+                    use_optional,
                     is_flatten: false,
                 });
             };
@@ -382,16 +414,17 @@ fn parse_struct(
 ) -> RustStruct {
     let (generics, params) = generics(&item.generics, scope, info);
     let attrs = Attrs::parse(&item.attrs);
-    if let Some(tag) = attrs.tag {
+    if let Some(tag) = &attrs.tag {
         let value = attrs
             .rename
+            .clone()
             .unwrap_or_else(|| crate::utils::rust_name(&item.ident));
-        info.tag = Some((tag, value));
+        info.tag = Some((tag.clone(), value));
     }
     let fields = parse_fields(
         &item.fields,
         attrs.rename_all.as_deref(),
-        attrs.default,
+        Some(&attrs),
         &params,
         scope,
         info,
@@ -450,15 +483,13 @@ fn parse_enum(
             let data = match &variant.fields {
                 Fields::Unit => VariantData::Unit,
                 Fields::Unnamed(unnamed) => {
-                    let mut types: Vec<_> =
-                        parse_fields(&variant.fields, None, false, &params, scope, info)
-                            .into_iter()
-                            .map(|f| f.ty)
-                            .collect();
-                    // Skipping a tuple element cannot turn a tuple variant into a newtype.
-                    if unnamed.unnamed.len() > 1 && types.len() == 1 {
-                        types = vec![crate::models::RustType::Tuple(types)];
+                    let fields = parse_fields(&variant.fields, None, None, &params, scope, info);
+                    let is_tuple = unnamed.unnamed.len() > 1;
+                    if is_tuple && (fields.len() == 1 || fields.iter().any(|f| f.use_optional)) {
+                        info.tuple_options
+                            .insert(index - 1, fields.iter().map(|f| f.use_optional).collect());
                     }
+                    let types: Vec<_> = fields.into_iter().map(|f| f.ty).collect();
                     if unnamed.unnamed.len() == 1 && types.is_empty() {
                         VariantData::Unit
                     } else {
@@ -468,7 +499,7 @@ fn parse_enum(
                 Fields::Named(_) => VariantData::Struct(parse_fields(
                     &variant.fields,
                     rule,
-                    false,
+                    None,
                     &params,
                     scope,
                     info,

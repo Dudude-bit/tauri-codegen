@@ -1,6 +1,6 @@
 import type { Channel } from "@tauri-apps/api/core";
-import { dispatch, fetchReport, getEvents, getUser, postChange, watch } from "./generated/client/commands";
-import type { Change, Event, Outcome, Record, Row, Timestamp, User, WatchOnEventChannelType } from "./generated/models/types";
+import { dispatch, fetchReport, getEvents, getUser, inspectTree, postChange, watch } from "./generated/client/commands";
+import type { Change, Entry, Event, Outcome, Payload, Record, Row, Timestamp, User, ValueTree, WatchOnEventChannelType } from "./generated/models/types";
 
 const at = "2026-12-14T19:00:00Z";
 const local: Timestamp = { seconds: 42 };
@@ -28,6 +28,7 @@ export function checkTypes() {
   postChange(7, change, at);
   // @ts-expect-error Jiff serializes to a string.
   const invalid: Promise<Timestamp> = result;
+  return invalid;
 }
 
 export function reports() {
@@ -43,4 +44,14 @@ export function reports() {
   // @ts-expect-error The Rust default type parameter is User.
   row.meta.next = { data: "invalid", next: null };
   return results;
+}
+
+export function inspect() {
+  const tree: ValueTree = { a: "text", b: { nested: "value" } };
+  const payloads: Payload[] = [{ kind: "Empty" }, { kind: "Count", n: 1 }];
+  const entries: Entry[] = [[1, true], [2, "a", false]];
+  const calls: Promise<Payload>[] = entries.map(entry => inspectTree(tree, entry));
+  // @ts-expect-error An omitted tuple field shifts later values to the left.
+  inspectTree(tree, [3, null, true]);
+  return { payloads, calls };
 }

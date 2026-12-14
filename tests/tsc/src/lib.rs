@@ -105,3 +105,29 @@ pub struct Row<Page> {
 fn fetch_report(req: tauri::ipc::Request<'_>, outcome: Outcome) -> Row<String> {
     todo!()
 }
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ValueTree {
+    Text(String),
+    Children(HashMap<String, Self>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+pub enum Payload {
+    Count(HashMap<String, u32>),
+    Empty(()),
+}
+
+#[derive(Serialize)]
+pub struct Entry(
+    pub u32,
+    #[serde(skip_serializing_if = "Option::is_none")] pub Option<String>,
+    pub bool,
+);
+
+#[tauri::command]
+fn inspect_tree(tree: ValueTree, entry: Entry) -> Payload {
+    todo!()
+}

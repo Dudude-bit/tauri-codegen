@@ -47,19 +47,28 @@ pub fn walk_custom_type_names<'a, F: FnMut(&'a str)>(ty: &'a RustType, visit: &m
 
 impl RustType {
     pub(crate) fn walk<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
-        visit(self);
+        self.walk_while(&mut |ty| {
+            visit(ty);
+            true
+        });
+    }
+
+    pub(crate) fn walk_while<'a>(&'a self, visit: &mut impl FnMut(&'a Self) -> bool) {
+        if !visit(self) {
+            return;
+        }
         match self {
             Self::Custom { args, .. } | Self::Tuple(args) => {
                 for arg in args {
-                    arg.walk(visit);
+                    arg.walk_while(visit);
                 }
             }
             Self::Vec(inner) | Self::Option(inner) | Self::Result(inner) | Self::Channel(inner) => {
-                inner.walk(visit)
+                inner.walk_while(visit)
             }
             Self::HashMap { key, value } => {
-                key.walk(visit);
-                value.walk(visit);
+                key.walk_while(visit);
+                value.walk_while(visit);
             }
             Self::Primitive(_) | Self::Generic(_) | Self::Unit | Self::Unknown(_) => {}
         }
@@ -91,12 +100,6 @@ impl RustType {
             }
             _ => None,
         }
-    }
-
-    pub(crate) fn uses_channel(&self) -> bool {
-        let mut found = false;
-        self.walk(&mut |ty| found |= matches!(ty, Self::Channel(_)));
-        found
     }
 
     /// Shorthand for a non-generic `Custom` reference — avoids the

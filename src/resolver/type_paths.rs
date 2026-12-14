@@ -1,6 +1,6 @@
 //! Resolve imported paths before reducing external types to their wire format.
 
-use super::{FileScope, ModuleResolver};
+use super::{FileScope, ModuleResolver, Origin};
 use crate::known_types::JIFF_STRING_TYPES;
 use crate::utils::rust_name;
 use std::collections::HashMap;
@@ -76,7 +76,7 @@ impl ModuleResolver {
             return Ok(None);
         };
         let mut current = match first.as_str() {
-            "" => return Ok(Some(rest.join("::"))),
+            "" => return Ok(Some(path.join("::"))),
             "crate" if module.starts_with(BINARY_ROOT) => BINARY_ROOT.into(),
             "crate" => "crate".into(),
             "self" => module.to_owned(),
@@ -110,31 +110,55 @@ impl ModuleResolver {
         name: &str,
         seen: &mut HashMap<String, Option<String>>,
     ) -> Lookup {
+        self.visible_member(module, name, module, seen)
+    }
+
+    fn visible_member(
+        &self,
+        module: &str,
+        name: &str,
+        caller: &str,
+        seen: &mut HashMap<String, Option<String>>,
+    ) -> Lookup {
         let key = format!("{module}::{name}");
-        if self.scopes.contains_key(&key) {
-            return Ok(Some(key));
-        }
-        let Some((file, scope)) = self.scopes.get(module) else {
-            return Ok(None);
+        let Some(scope) = self.scopes.get(module) else {
+            return Ok(self.scopes.contains_key(&key).then_some(key));
         };
-        if self.duplicate_imports.contains(&key) {
-            return Err(vec![file.clone()]);
-        }
-        if scope.local_types.contains_key(name) {
+        let binding = scope.names.get(name);
+        if let Some((access, origin)) = binding {
+            if !access.allows(module, caller) {
+                return Ok(None);
+            }
+            match origin {
+                Origin::Local => return Ok(Some(key)),
+                Origin::Ambiguous => return Err(vec![scope.file.clone()]),
+                Origin::Import(_) => {}
+            }
+        } else if self.scopes.contains_key(&key) && module == caller {
             return Ok(Some(key));
         }
-        if let Some(result) = seen.get(&key) {
+        // Cyclic public re-exports may return to a module through a different caller.
+        let lookup = if caller == module {
+            key
+        } else {
+            format!("{key}@{caller}")
+        };
+        if let Some(result) = seen.get(&lookup) {
             return Ok(result.clone());
         }
-        seen.insert(key.clone(), None);
-        let result = if let Some(import) = scope.imports.get(name) {
-            self.resolve_path_in(module, &import.path, seen)?
+        seen.insert(lookup.clone(), None);
+        let result = if let Some((_, Origin::Import(path))) = binding {
+            self.resolve_path_in(module, path, seen)?
         } else {
             let mut found = None;
-            for path in &scope.wildcard_imports {
+            for (access, path) in &scope.globs {
+                if !access.allows(module, caller) {
+                    continue;
+                }
                 let Some(source) = self.resolve_path_in(module, path, seen)? else {
                     continue;
                 };
+                let source = source.trim_start_matches("::");
                 let candidate = format!("{source}::{name}");
                 let current = if JIFF_STRING_TYPES.contains(&candidate.as_str())
                     || matches!(
@@ -146,7 +170,7 @@ impl ModuleResolver {
                             | "tauri::command"
                     ) {
                     candidate
-                } else if let Some(member) = self.member(&source, name, seen)? {
+                } else if let Some(member) = self.visible_member(source, name, module, seen)? {
                     member
                 } else {
                     continue;
@@ -157,7 +181,7 @@ impl ModuleResolver {
                         .chain([&current])
                         .filter_map(|item: &String| {
                             let (module, _) = item.rsplit_once("::")?;
-                            self.scopes.get(module).map(|(path, _)| path.clone())
+                            self.scopes.get(module).map(|scope| scope.file.clone())
                         })
                         .collect();
                     return Err(sources);
@@ -166,7 +190,7 @@ impl ModuleResolver {
             }
             found
         };
-        seen.insert(key, result.clone());
+        seen.insert(lookup, result.clone());
         Ok(result)
     }
 }
@@ -183,6 +207,20 @@ impl TypeScope<'_> {
         let parts: Vec<_> = path.segments.iter().map(|s| rust_name(&s.ident)).collect();
         if self.resolver.files.is_empty() {
             return parts.join("::");
+        }
+        if path.leading_colon.is_some() {
+            return format!("::{resolved}");
+        }
+        if !resolved.contains("::")
+            && self
+                .resolver
+                .scopes
+                .get(&self.module)
+                .is_some_and(|scope| !scope.globs.is_empty())
+        {
+            // An unresolved glob may refer to a dependency that is not indexed.
+            // Never borrow an unrelated declaration elsewhere in the source tree.
+            return format!("{}::{resolved}", self.module);
         }
         // Keep the public alias but qualify it in the scope that defines it.
         let Some((name, prefix)) = parts.split_last() else {
@@ -209,5 +247,9 @@ impl TypeScope<'_> {
             // Keep the lexical path until the collector can report an ambiguity
             // with the source locations, and only if the binding is reachable.
             .unwrap_or_else(|_| Some(format!("{}::{}", self.module, parts.join("::"))))
+            .map(|origin| match origin.strip_prefix("::") {
+                Some(path) if crate::known_types::known_origin(path) => path.to_owned(),
+                _ => origin,
+            })
     }
 }

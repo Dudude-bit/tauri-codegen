@@ -854,3 +854,27 @@ fn test_macro_generated_types_can_be_resolved() {
         res => panic!("Expected Found for macro-generated type, got {:?}", res),
     }
 }
+
+#[test]
+fn alias_lookup_reports_the_rust_base_before_json_projection() {
+    let mut resolver = ModuleResolver::new();
+    let path = base_path().join("lib.rs");
+    resolver
+        .parse_file(
+            &path,
+            r#"
+        type Pages = std::collections::BTreeMap<String, u32>;
+        type View = Pages;
+        type Owned = Box<String>;
+        type Group = std::collections::HashSet<i32>;
+    "#,
+            &base_path(),
+        )
+        .unwrap();
+    for (name, expected) in [("View", "BTreeMap"), ("Owned", "Box"), ("Group", "HashSet")] {
+        assert_eq!(
+            resolver.resolve_alias_target(name, &path).as_deref(),
+            Some(expected)
+        );
+    }
+}

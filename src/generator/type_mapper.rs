@@ -56,6 +56,18 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
                 }
                 _ => "string".into(),
             };
+            // Recursive aliases are legal through an index signature, but
+            // TypeScript rejects the same recursion through Record<K, V>.
+            if matches!(key_ts.as_str(), "string" | "number") {
+                let mut alias = false;
+                crate::models::walk_custom_type_names(value, &mut |path| {
+                    let name = crate::utils::simple_name(path);
+                    alias |= ctx.is_enum(name) || ctx.aliases.contains_key(name);
+                });
+                if alias {
+                    return format!("{{ [key: {key_ts}]: {value_ts} }}");
+                }
+            }
             let record = format!("{}<{key_ts}, {value_ts}>", ctx.builtin("Record"));
             if matches!(key.as_ref(), RustType::Custom { .. } | RustType::Generic(_)) {
                 format!("{}<{record}>", ctx.builtin("Partial"))

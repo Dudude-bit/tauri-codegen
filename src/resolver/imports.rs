@@ -9,7 +9,30 @@ use std::path::Path;
 use syn::{Item, UseTree};
 
 use super::helpers::extract_base_type_name;
-use super::{FileScope, ImportedType, ModuleResolver, TypeKind};
+use super::{Access, FileScope, ImportedType, ModuleResolver, ModuleScope, Origin, TypeKind};
+
+fn access(vis: &syn::Visibility, module: &str) -> Access {
+    match vis {
+        syn::Visibility::Public(_) => Access::Public,
+        syn::Visibility::Inherited => Access::Private,
+        syn::Visibility::Restricted(vis) if vis.path.is_ident("crate") => Access::Public,
+        syn::Visibility::Restricted(vis) if vis.path.is_ident("self") => Access::Private,
+        syn::Visibility::Restricted(vis) if vis.path.is_ident("super") => Access::Restricted(
+            module
+                .rsplit_once("::")
+                .map_or("crate", |(parent, _)| parent)
+                .into(),
+        ),
+        syn::Visibility::Restricted(vis) => Access::Restricted(
+            vis.path
+                .segments
+                .iter()
+                .map(|s| rust_name(&s.ident))
+                .collect::<Vec<_>>()
+                .join("::"),
+        ),
+    }
+}
 
 impl ModuleResolver {
     /// Register a type from cargo expand output, but ONLY if it doesn't already exist
@@ -47,10 +70,13 @@ impl ModuleResolver {
             |module, def, info| {
                 let key = format!("{module}::{}", def.name());
                 let values = definitions.entry(def.name().to_owned()).or_default();
-                if path == Path::new("<cargo-expand>")
-                    && values.iter().any(|(item, _)| *item == key)
-                {
-                    return;
+                if path == Path::new("<cargo-expand>") {
+                    match values.iter().filter(|(item, _)| *item == key).count() {
+                        0 => {}
+                        1 => return,
+                        // Multiple source definitions behind cfg. Expansion selects the active one.
+                        _ => values.retain(|(item, _)| *item != key),
+                    }
                 }
                 details.insert(key.clone(), info);
                 values.push((key, def));
@@ -64,18 +90,17 @@ impl ModuleResolver {
     // retain their original serde attributes and file locations.
     pub(crate) fn merge_expanded_scopes(&mut self, items: &[Item]) {
         let expanded = Self::for_items(items);
-        for (module, (_, scope)) in expanded.scopes {
-            let (_, dest) = self
-                .scopes
-                .entry(module)
-                .or_insert_with(|| ("<cargo-expand>".into(), FileScope::default()));
-            dest.local_types.extend(scope.local_types);
-            for (key, import) in scope.imports {
-                dest.imports.entry(key).or_insert(import);
+        for (module, scope) in expanded.scopes {
+            let dest = self.scopes.entry(module).or_insert_with(|| ModuleScope {
+                file: "<cargo-expand>".into(),
+                ..Default::default()
+            });
+            for (name, binding) in scope.names {
+                dest.names.entry(name).or_insert(binding);
             }
-            for glob in scope.wildcard_imports {
-                if !dest.wildcard_imports.contains(&glob) {
-                    dest.wildcard_imports.push(glob);
+            for glob in scope.globs {
+                if !dest.globs.contains(&glob) {
+                    dest.globs.push(glob);
                 }
             }
         }
@@ -83,14 +108,7 @@ impl ModuleResolver {
 
     pub(crate) fn index_file(&mut self, path: &Path, items: &[Item], base_path: &Path) {
         if let Some(previous) = self.files.remove(path) {
-            self.duplicate_imports.retain(|key| {
-                !key.rsplit_once("::").is_some_and(|(module, _)| {
-                    self.scopes
-                        .get(module)
-                        .is_some_and(|(source, _)| source == path)
-                })
-            });
-            self.scopes.retain(|_, (source, _)| source != path);
+            self.scopes.retain(|_, scope| scope.file != path);
             for name in previous.local_types.keys() {
                 if let Some(files) = self.type_definitions.get_mut(name) {
                     files.retain(|file| file != path);
@@ -135,62 +153,68 @@ impl ModuleResolver {
         path: &Path,
         file: &mut FileScope,
     ) {
-        let mut scope = FileScope::default();
+        let mut scope = ModuleScope {
+            file: path.to_owned(),
+            ..Default::default()
+        };
         for item in items {
-            match item {
+            let local = match item {
                 Item::Use(u) => {
                     let mut prefix = Vec::new();
                     if u.leading_colon.is_some() {
                         prefix.push(String::new());
                     }
                     Self::parse_use_tree(&u.tree, &mut prefix, &mut |name, path| {
+                        let visibility = access(&u.vis, module);
                         if let Some(name) = name {
-                            let import = ImportedType { path };
-                            if let Some(previous) = scope.imports.get(&name) {
-                                if previous.path != import.path {
-                                    self.duplicate_imports.insert(format!("{module}::{name}"));
+                            file.imports
+                                .insert(name.clone(), ImportedType { path: path.clone() });
+                            let origin = match scope.names.get(&name) {
+                                None => Origin::Import(path),
+                                Some((_, Origin::Import(previous))) if *previous == path => {
+                                    Origin::Import(path)
                                 }
-                            }
-                            scope.imports.insert(name, import);
+                                _ => Origin::Ambiguous,
+                            };
+                            scope.names.insert(name, (visibility, origin));
                         } else {
-                            scope.wildcard_imports.push(path);
+                            file.wildcard_imports.push(path.clone());
+                            scope.globs.push((visibility, path));
                         }
                     });
+                    continue;
                 }
-                Item::Struct(s) => {
-                    scope
-                        .local_types
-                        .insert(rust_name(&s.ident), TypeKind::Struct);
-                }
-                Item::Enum(e) => {
-                    scope
-                        .local_types
-                        .insert(rust_name(&e.ident), TypeKind::Enum);
-                }
+                Item::Struct(s) => (rust_name(&s.ident), &s.vis, TypeKind::Struct),
+                Item::Enum(e) => (rust_name(&e.ident), &e.vis, TypeKind::Enum),
                 Item::Type(t) => {
                     let name = rust_name(&t.ident);
-                    scope.local_types.insert(name.clone(), TypeKind::Struct);
                     if let Some(base_type) = extract_base_type_name(&t.ty) {
-                        scope.type_aliases.insert(name, base_type);
+                        file.type_aliases.insert(name.clone(), base_type);
                     }
+                    (name, &t.vis, TypeKind::Struct)
                 }
                 Item::Mod(m) => {
-                    let child = format!("{module}::{}", rust_name(&m.ident));
+                    let name = rust_name(&m.ident);
+                    let child = format!("{module}::{name}");
+                    scope
+                        .names
+                        .insert(name, (access(&m.vis, module), Origin::Local));
                     if let Some((_, items)) = &m.content {
                         self.index_module(&child, items, path, file);
                     } else {
                         self.scopes.entry(child).or_default();
                     }
+                    continue;
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let (name, vis, kind) = local;
+            file.local_types.insert(name.clone(), kind);
+            scope
+                .names
+                .insert(name, (access(vis, module), Origin::Local));
         }
-        file.local_types.extend(scope.local_types.clone());
-        file.imports.extend(scope.imports.clone());
-        file.wildcard_imports.extend(scope.wildcard_imports.clone());
-        file.type_aliases.extend(scope.type_aliases.clone());
-        self.scopes
-            .insert(module.to_owned(), (path.to_path_buf(), scope));
+        self.scopes.insert(module.to_owned(), scope);
     }
 
     /// Register a type definition, avoiding duplicates
@@ -242,7 +266,7 @@ impl ModuleResolver {
         for component in relative.components() {
             if let std::path::Component::Normal(s) = component {
                 let s = s.to_string_lossy();
-                if s == "mod.rs" || s == "lib.rs" || s == "main.rs" {
+                if s == "mod.rs" || (parts.len() == 1 && (s == "lib.rs" || s == "main.rs")) {
                     continue;
                 }
                 let name = s.trim_end_matches(".rs");

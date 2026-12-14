@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::diagnostics::Diagnostics;
-use crate::models::{
-    walk_custom_type_names, RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand,
-};
+use crate::models::{RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand};
 use crate::parser::{
     type_parser::{Definition, ModelInfo},
     ParsedTypes,
@@ -74,20 +72,27 @@ struct Graph<'a> {
 impl Graph<'_> {
     fn visit(&mut self, ty: &RustType, from: &Path, owner: Option<&str>) {
         let mut names = BTreeSet::new();
-        walk_custom_type_names(ty, &mut |name| {
-            if name != crate::known_types::SERIALIZED_RESULT
-                && owner != Some(name)
-                && (name != "Self" || owner.is_none())
+        ty.walk_while(&mut |ty| {
+            let RustType::Custom { name, args } = ty else {
+                return true;
+            };
+            if name == crate::known_types::SERIALIZED_RESULT
+                || owner == Some(name)
+                || (name == "Self" && owner.is_some())
             {
-                names.insert(name);
+                return true;
             }
+            names.insert(name.as_str());
+            // An unresolved generic becomes unknown as a whole. Its argument
+            // types cannot occur in either module solely through this use.
+            args.is_empty() || matches!(self.resolver.lookup(name, from), Ok(Some(_)))
         });
         for name in names {
-            self.enqueue(name, from);
+            self.enqueue(name, from, owner.is_none());
         }
     }
 
-    fn register(&mut self, name: &str, key: &str, file: &Path) -> bool {
+    fn register(&mut self, name: &str, key: &str, file: &Path) {
         if let Some((previous, source)) = self.names.get(name) {
             if previous != key || source != file {
                 self.diag.error(format!(
@@ -102,13 +107,12 @@ impl Graph<'_> {
                     files.push(file.into());
                 }
             }
-            return false;
+            return;
         }
         self.names.insert(name.into(), (key.into(), file.into()));
-        true
     }
 
-    fn enqueue(&mut self, path: &str, from: &Path) {
+    fn enqueue(&mut self, path: &str, from: &Path, in_signature: bool) {
         let name = simple_name(path);
         let binding = match self.resolver.lookup(path, from) {
             Ok(Some(binding)) => binding,
@@ -124,12 +128,12 @@ impl Graph<'_> {
                 return;
             }
         };
-        if !self.register(name, binding.key, binding.file) {
-            return;
-        }
+        let first = !self.requested.contains_key(binding.key);
         let requests = self.requested.entry(binding.key.into()).or_default();
-        requests.insert(name.into());
-        if requests.len() > 1 {
+        if in_signature || name != simple_name(binding.key) {
+            requests.insert(name.into());
+        }
+        if !first {
             return;
         }
         let def = binding
@@ -167,17 +171,27 @@ impl Graph<'_> {
             declarations.push((key, def));
         }
 
-        let mut info = HashMap::new();
-        let mut reexports = BTreeMap::new();
+        // An internal field can refer to a declaration by its original
+        // name even when the public signature selected an explicit alias.
+        for (key, def) in &declarations {
+            let names = self.requested.get_mut(key).expect("queued binding");
+            if names.is_empty() {
+                names.insert(def.name().to_owned());
+            }
+            for name in names.clone() {
+                self.register(&name, key, def.source());
+            }
+        }
+        let mut renamed = HashMap::new();
         // Expose the original name when unique. If two structs are both
         // called User, distinct explicit imports can name each declaration.
-        for (key, mut def) in declarations {
-            let names = &self.requested[&key];
+        for (key, def) in &mut declarations {
+            let names = &self.requested[key];
             let occupied = counts[def.name()] > 1
                 || self
                     .names
                     .get(def.name())
-                    .is_some_and(|(other, _)| *other != key);
+                    .is_some_and(|(other, _)| other != key);
             if occupied && !names.contains(def.name()) {
                 def.rename(
                     names
@@ -185,8 +199,15 @@ impl Graph<'_> {
                         .expect("every reachable type has a name")
                         .clone(),
                 );
+                renamed.insert(key.clone(), def.name().to_owned());
             }
-            def.bind_self(&key);
+        }
+
+        let mut info = HashMap::new();
+        let mut reexports = BTreeMap::new();
+        for (key, mut def) in declarations {
+            let names = &self.requested[&key];
+            def.bind_references(&key, &renamed);
             if let Some(details) = self.resolver.details.get(&key) {
                 for msg in &details.warnings {
                     self.diag.warn(format!(
