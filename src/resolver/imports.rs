@@ -35,7 +35,7 @@ impl ModuleResolver {
             ..Default::default()
         };
 
-        self.index_module(&scope.module_key(path), &syntax.items, &mut scope);
+        self.index_module(&self.module_key(&scope, path), &syntax.items, &mut scope);
         for name in scope.local_types.keys() {
             self.register_type_definition(name, path);
         }

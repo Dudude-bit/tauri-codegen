@@ -200,6 +200,70 @@ fn jiff_alias_of_an_application_module_is_local() {
 }
 
 #[test]
+fn jiff_does_not_leak_from_library_to_binary_modules() {
+    let project = Project::with_source(
+        r#"
+        use jiff::Timestamp;
+        #[tauri::command]
+        fn remote(at: Timestamp) -> Timestamp { todo!() }
+    "#,
+    );
+    project.add_source(
+        "main.rs",
+        r#"
+        pub struct Timestamp { pub seconds: i64 }
+        mod commands;
+        fn main() {}
+    "#,
+    );
+    project.add_source(
+        "commands.rs",
+        r#"
+        use super::Timestamp;
+        #[tauri::command]
+        fn store(at: Timestamp) -> super::Timestamp { todo!() }
+    "#,
+    );
+    run_generate_ok(&project);
+    let commands = std::fs::read_to_string(&project.commands_out).unwrap();
+    let types = std::fs::read_to_string(&project.types_out).unwrap();
+    assert!(
+        commands.contains("remote(at: string): Promise<string>"),
+        "{commands}"
+    );
+    assert!(
+        commands.contains("store(at: Timestamp): Promise<Timestamp>"),
+        "{commands}"
+    );
+    assert!(types.contains("export interface Timestamp"), "{types}");
+}
+
+#[test]
+fn jiff_and_local_aliases_respect_the_command_module() {
+    let project = Project::with_source(
+        r#"
+        mod models {
+            pub struct Alpha { pub alpha: String }
+            pub struct Beta { pub beta: i64 }
+        }
+        use crate::models::Alpha as Dto;
+        use jiff::Timestamp as Instant;
+        mod commands {
+            use crate::models::Beta as Dto;
+            use crate::models::Beta as Instant;
+            #[tauri::command]
+            fn latest(at: Instant) -> Dto { todo!() }
+        }
+    "#,
+    );
+    run_generate_ok(&project);
+    let types = std::fs::read_to_string(&project.types_out).unwrap();
+    assert!(types.contains("export type Dto = Beta;"), "{types}");
+    assert!(types.contains("export type Instant = Beta;"), "{types}");
+    assert!(!types.contains("Alpha"), "{types}");
+}
+
+#[test]
 fn crate_qualified_path_in_command_signature() {
     let project = Project::with_source(
         r#"

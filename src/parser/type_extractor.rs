@@ -127,13 +127,7 @@ pub(super) fn parse_in_scope(
                     // propagate into `Custom.args` so command signatures
                     // carry the concrete instantiation through to TS.
                     _ => {
-                        let full_name = type_path
-                            .path
-                            .segments
-                            .iter()
-                            .map(|s| s.ident.to_string())
-                            .collect::<Vec<_>>()
-                            .join("::");
+                        let full_name = scope.reference(&type_path.path, resolved);
 
                         let args = match &segment.arguments {
                             PathArguments::AngleBracketed(angle) => angle

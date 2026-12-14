@@ -1,6 +1,6 @@
 //! Resolve imported paths before reducing external types to their wire format.
 
-use super::{FileScope, ModuleResolver};
+use super::{FileScope, ModuleResolver, ResolutionResult};
 use crate::known_types::JIFF_STRING_TYPES;
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,21 +11,38 @@ pub(crate) struct TypeScope<'a> {
     module: String,
 }
 
-impl FileScope {
-    pub(super) fn module_key(&self, file: &Path) -> String {
-        // Tauri apps often have both roots in src/. The binary's imports
-        // must not replace the library's when main.rs is scanned last.
-        if self.module_path == ["crate"]
-            && file.ends_with("main.rs")
-            && file.with_file_name("lib.rs").is_file()
-        {
-            return "crate::main.rs".into();
-        }
-        self.module_path.join("::")
-    }
-}
+const BINARY_ROOT: &str = "crate::main.rs";
 
 impl ModuleResolver {
+    // The two crate roots of a Tauri app can declare different imports.
+    // A module in its own file follows the root that declares it.
+    pub(super) fn module_key(&self, scope: &FileScope, file: &Path) -> String {
+        if scope.module_path == ["crate"]
+            && file.ends_with("main.rs")
+            && self.files.contains_key(&file.with_file_name("lib.rs"))
+        {
+            return BINARY_ROOT.into();
+        }
+        if let Some(top) = scope.module_path.get(1) {
+            if self.scopes.contains_key(&format!("{BINARY_ROOT}::{top}"))
+                && !self.scopes.contains_key(&format!("crate::{top}"))
+            {
+                return format!("{BINARY_ROOT}::{}", scope.module_path[1..].join("::"));
+            }
+        }
+        scope.module_path.join("::")
+    }
+
+    pub(super) fn scoped_alias(&self, path: &str) -> Option<ResolutionResult> {
+        let (module, alias) = path.rsplit_once("::")?;
+        let target = self.member(module, alias, &mut HashMap::new())?;
+        if !target.starts_with("crate::") || crate::utils::simple_name(&target) == alias {
+            return None;
+        }
+        let parts: Vec<_> = target.split("::").map(str::to_owned).collect();
+        Some(self.wrap_alias_if_needed(self.resolve_module_path(&parts), alias, &parts))
+    }
+
     pub(crate) fn for_items(items: &[Item]) -> Self {
         let mut resolver = Self::new();
         resolver.index_module("crate", items, &mut FileScope::default());
@@ -44,7 +61,7 @@ impl ModuleResolver {
             resolver: self,
             module: self
                 .file_scope(file)
-                .map(|s| s.module_key(file))
+                .map(|s| self.module_key(s, file))
                 .unwrap_or_else(|| "crate".into()),
         }
     }
@@ -58,7 +75,7 @@ impl ModuleResolver {
         let (first, rest) = path.split_first()?;
         let mut current = match first.as_str() {
             "" => return Some(rest.join("::")),
-            "crate" if module.starts_with("crate::main.rs") => "crate::main.rs".into(),
+            "crate" if module.starts_with(BINARY_ROOT) => BINARY_ROOT.into(),
             "crate" => "crate".into(),
             "self" => module.to_owned(),
             "super" => module.rsplit_once("::")?.0.to_owned(),
@@ -119,6 +136,24 @@ impl TypeScope<'_> {
             resolver: self.resolver,
             module: format!("{}::{name}", self.module),
         }
+    }
+
+    pub(crate) fn reference(&self, path: &syn::Path, resolved: &str) -> String {
+        if let Some(ident) = path.get_ident() {
+            let name = ident.to_string();
+            if !self.resolver.files.is_empty()
+                && resolved.starts_with("crate::")
+                && crate::utils::simple_name(resolved) != name
+            {
+                return format!("{}::{name}", self.module);
+            }
+            return name;
+        }
+        path.segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::")
     }
 
     pub(crate) fn resolve(&self, path: &syn::Path) -> Option<String> {

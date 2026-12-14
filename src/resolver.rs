@@ -103,6 +103,9 @@ impl ModuleResolver {
 
     /// Resolve a type name in the context of a specific file
     pub fn resolve_type(&self, type_path: &str, from_file: &Path) -> ResolutionResult {
+        if let Some(alias) = self.scoped_alias(type_path) {
+            return alias;
+        }
         let segments: Vec<&str> = type_path.split("::").filter(|s| !s.is_empty()).collect();
         let type_name = segments.last().copied().unwrap_or("");
 

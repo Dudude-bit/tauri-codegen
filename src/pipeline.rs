@@ -244,8 +244,16 @@ impl Pipeline {
         }
 
         // Resolve imports only after every module has been indexed, regardless of scan order.
+        let mut files: Vec<_> = rust_files.iter().enumerate().collect();
+        files.sort_by_key(
+            |(_, file)| match file.file_name().and_then(|n| n.to_str()) {
+                Some("lib.rs") => 0,
+                Some("main.rs") => 1,
+                _ => 2,
+            },
+        );
         let mut sources = Vec::new();
-        for file_path in rust_files {
+        for (order, file_path) in files {
             let content = fs::read_to_string(file_path)
                 .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
@@ -258,9 +266,10 @@ impl Pipeline {
                 ));
                 continue;
             }
-            sources.push((file_path, content));
+            sources.push((order, file_path, content));
         }
-        for (file_path, content) in sources {
+        sources.sort_by_key(|(order, _, _)| *order);
+        for (_, file_path, content) in sources {
             let syntax = syn::parse_file(&content)?;
             let file_commands = commands_in_scope(&syntax.items, file_path, &resolver);
             if !file_commands.is_empty() {
