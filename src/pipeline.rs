@@ -245,14 +245,15 @@ impl Pipeline {
             aliases,
             ..
         } = models;
-        let mut ctx = GeneratorContext::for_pipeline(
+        let ctx = GeneratorContext::for_pipeline(
             config.naming.clone(),
             commands,
             structs,
             enums,
             aliases,
+            info,
+            models.unresolved.keys().cloned(),
         )?;
-        ctx.set_resolution(info, models.unresolved.keys().cloned());
         let channel_aliases = collect_channel_type_aliases(commands, &ctx);
         ctx.validate_channel_aliases(&channel_aliases)?;
 
@@ -321,31 +322,26 @@ impl Pipeline {
         );
     }
 
-    /// Step 2.5: Filter out Tauri special types from command arguments
-    /// This handles both direct uses (State<T>) and type aliases (type MyState = State<T>)
-    fn filter_tauri_special_args(
-        &self,
-        commands: &mut [crate::models::TauriCommand],
-        resolver: &ModuleResolver,
-    ) {
-        for cmd in commands.iter_mut() {
+    /// Only the outer command Result is unwrapped by Tauri. Framework
+    /// arguments such as State and Request come from the invocation itself.
+    fn filter_tauri_special_args(&self, commands: &mut [TauriCommand], resolver: &ModuleResolver) {
+        for cmd in commands {
+            if let Some(result) = cmd
+                .return_type
+                .as_ref()
+                .and_then(|ty| resolver.expand_alias(ty, &cmd.source_file))
+                .and_then(|ty| ty.as_command_result())
+            {
+                cmd.return_type = Some(result);
+            }
             cmd.args.retain(|arg| {
-                let name = match &arg.ty {
-                    RustType::Custom { name, .. } | RustType::Unknown(name) => name,
-                    _ => return true,
-                };
-                let simple = crate::utils::simple_name(name);
-                if !name.starts_with("crate::") && known_types::is_tauri_special_type(simple) {
-                    return false;
+                let resolved = resolver.expand_alias(&arg.ty, &cmd.source_file);
+                match resolved.as_ref().unwrap_or(&arg.ty) {
+                    RustType::Custom { name, .. } | RustType::Unknown(name) => {
+                        !known_types::injected(name)
+                    }
+                    _ => true,
                 }
-                !resolver
-                    .alias_path(name, &cmd.source_file)
-                    .is_some_and(|target| {
-                        !target.starts_with("crate::")
-                            && known_types::is_tauri_special_type(crate::utils::simple_name(
-                                &target,
-                            ))
-                    })
             });
         }
     }

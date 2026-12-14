@@ -11,6 +11,7 @@ use crate::parser::type_parser::ModelInfo;
 use std::collections::{HashMap, HashSet};
 
 use crate::config::NamingConfig;
+use crate::models::{RustType, RustTypeAlias};
 
 /// Context for code generation.
 ///
@@ -25,6 +26,8 @@ pub struct GeneratorContext {
     strict: bool,
     unresolved: HashSet<String>,
     info: HashMap<String, ModelInfo>,
+    generic_names: HashMap<String, String>,
+    aliases: HashMap<String, RustTypeAlias>,
     channel_type: String,
     channel_in_alias: bool,
 }
@@ -39,6 +42,8 @@ impl GeneratorContext {
             strict: false,
             unresolved: HashSet::new(),
             info: HashMap::new(),
+            generic_names: HashMap::new(),
+            aliases: HashMap::new(),
             channel_type: "Channel".into(),
             channel_in_alias: false,
         }
@@ -90,17 +95,25 @@ impl GeneratorContext {
         ))
     }
 
-    pub(crate) fn set_resolution(
-        &mut self,
-        info: HashMap<String, ModelInfo>,
-        unresolved: impl Iterator<Item = String>,
-    ) {
-        self.info = info;
-        self.unresolved.extend(unresolved);
-    }
-
     fn resolved(&self, path: &str) -> bool {
         !self.unresolved.contains(path) && self.is_custom_type(crate::utils::simple_name(path))
+    }
+
+    fn generic_name(&self, name: &str) -> String {
+        self.generic_names
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| names::type_binding(name.trim_start_matches("r#").to_owned()))
+    }
+
+    fn expand_alias(&self, ty: &RustType) -> Option<RustType> {
+        RustTypeAlias::expand(ty, |name| {
+            if !self.resolved(name) {
+                return None;
+            }
+            let alias = self.aliases.get(crate::utils::simple_name(name))?;
+            Some((&alias.name, alias, &self.info.get(&alias.name)?.defaults))
+        })
     }
 
     fn channel_import(&self) -> String {

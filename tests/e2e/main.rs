@@ -17,6 +17,7 @@ mod channels;
 mod errors;
 mod identity;
 mod init;
+mod models;
 mod modules;
 mod output;
 mod path_qualified;

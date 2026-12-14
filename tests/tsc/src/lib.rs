@@ -28,9 +28,18 @@ pub struct Timestamp {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "event-kind", content = "event-data", rename_all = "camelCase", rename_all_fields = "kebab-case")]
+#[serde(
+    tag = "event-kind",
+    content = "event-data",
+    rename_all = "camelCase",
+    rename_all_fields = "kebab-case"
+)]
 pub enum Change {
-    HTTPServer { user_id: i32, r#type: String, time: jiff::Timestamp },
+    HTTPServer {
+        user_id: i32,
+        r#type: String,
+        time: jiff::Timestamp,
+    },
     #[serde(rename = "special \"event\"")]
     Ping,
 }
@@ -41,16 +50,58 @@ pub struct Record<K> {
 }
 
 #[tauri::command]
-fn get_user(id: i32) -> Result<User, String> { todo!() }
+fn get_user(id: i32) -> Result<User, String> {
+    todo!()
+}
 
 #[tauri::command]
-fn get_events() -> Result<Vec<Event>, String> { todo!() }
+fn get_events() -> Result<Vec<Event>, String> {
+    todo!()
+}
 
 #[tauri::command]
-fn dispatch(m: Msg, bag: HashMap<String, i32>) -> Result<(), String> { todo!() }
+fn dispatch(m: Msg, bag: HashMap<String, i32>) -> Result<(), String> {
+    todo!()
+}
 
 #[tauri::command(rename = "post-change", rename_all = "snake_case")]
-fn send(user_id: i64, r#class: Change, invoke: Timestamp) -> jiff::Timestamp { todo!() }
+fn send(user_id: i64, r#class: Change, invoke: Timestamp) -> jiff::Timestamp {
+    todo!()
+}
 
 #[tauri::command]
 fn watch(data: Record<String>, on_event: Events<Change>) {}
+
+#[derive(Serialize, Deserialize)]
+pub enum Outcome {
+    Done(#[serde(skip)] String),
+    Other(u32, #[serde(skip)] bool),
+    #[serde(untagged)]
+    Raw(String),
+}
+
+pub struct Page<T = User> {
+    pub data: T,
+    pub next: Option<Box<Self>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename = "message")]
+pub struct Report {
+    pub code: u32,
+    #[serde(flatten)]
+    pub labels: HashMap<String, String>,
+}
+
+pub struct Row<Page> {
+    pub data: Page,
+    pub meta: crate::Page,
+    pub status: Result<u32, String>,
+    pub done: (),
+    pub report: Report,
+}
+
+#[tauri::command]
+fn fetch_report(req: tauri::ipc::Request<'_>, outcome: Outcome) -> Row<String> {
+    todo!()
+}

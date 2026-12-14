@@ -4,7 +4,7 @@ use crate::models::{
 };
 
 use super::{
-    names::{literal, property, type_binding},
+    names::{literal, property},
     type_mapper::rust_to_typescript,
     GeneratorContext, HEADER,
 };
@@ -18,6 +18,10 @@ pub fn generate_types_file(
 ) -> String {
     let mut output = String::from(HEADER);
     let mut channel = ctx.channel_in_alias
+        || ctx
+            .info
+            .values()
+            .any(|model| model.defaults.values().any(RustType::uses_channel))
         || structs
             .iter()
             .flat_map(|s| &s.fields)
@@ -53,28 +57,32 @@ pub fn generate_types_file(
 }
 
 fn declaration(name: &str, generics: &[String], ctx: &GeneratorContext) -> String {
+    let model = ctx.info.get(name);
     let name = ctx.format_type_name(name);
     if generics.is_empty() {
         return name;
     }
     let params: Vec<_> = generics
         .iter()
-        .map(|p| type_binding(p.trim_start_matches("r#").to_owned()))
+        .map(|p| {
+            let param = ctx.generic_name(p);
+            match model.and_then(|info| info.defaults.get(p)) {
+                Some(ty) => format!("{param} = {}", rust_to_typescript(ty, ctx)),
+                None => param,
+            }
+        })
         .collect();
     format!("{name}<{}>", params.join(", "))
 }
 
-fn render_field(field: &StructField, ctx: &GeneratorContext) -> String {
+fn render_field(field: &StructField, ctx: &GeneratorContext) -> (String, String) {
     let ty = match &field.ty {
         RustType::Option(inner) if field.use_optional => inner.as_ref(),
         other => other,
     };
     let marker = if field.use_optional { "?" } else { "" };
-    format!(
-        "{}{marker}: {}",
-        property(&field.name),
-        rust_to_typescript(ty, ctx)
-    )
+    let value = rust_to_typescript(ty, ctx);
+    (format!("{}{marker}: {value}", property(&field.name)), value)
 }
 
 fn flatten(field: &StructField, ctx: &GeneratorContext) -> String {
@@ -106,13 +114,51 @@ fn object(
     ctx: &GeneratorContext,
 ) -> String {
     let mut props: Vec<_> = tag.into_iter().collect();
+    let mut fixed = Vec::new();
+    if !props.is_empty() {
+        fixed.push("string".to_owned());
+    }
+    let mut maps = Vec::new();
     let mut parts = Vec::new();
     for field in fields {
-        if field.is_flatten {
-            parts.push(flatten(field, ctx));
-        } else {
-            props.push(render_field(field, ctx));
+        if !field.is_flatten {
+            let (prop, value) = render_field(field, ctx);
+            props.push(prop);
+            fixed.push(value);
+            if field.use_optional {
+                fixed.push("undefined".into());
+            }
+            continue;
         }
+        let ty = match &field.ty {
+            RustType::Option(inner) => inner.as_ref(),
+            other => other,
+        };
+        let expanded = ctx.expand_alias(ty);
+        if let RustType::HashMap { key, value } = expanded.as_ref().unwrap_or(ty) {
+            if rust_to_typescript(key, ctx) == "string" {
+                maps.push(rust_to_typescript(value, ctx));
+                continue;
+            }
+        }
+        parts.push(flatten(field, ctx));
+    }
+    // TypeScript's string index signature also covers the non-flattened
+    // fields. Include their types so valid payloads such as { id: 1 } work.
+    if !maps.is_empty() {
+        for part in &parts {
+            fixed.push(format!("({part})[keyof ({part})]"));
+        }
+        for member in fixed {
+            if !maps.contains(&member) {
+                maps.push(member);
+            }
+        }
+        parts.push(format!(
+            "{}<string, {}>",
+            ctx.builtin("Record"),
+            maps.join(" | ")
+        ));
     }
     if !props.is_empty() || parts.is_empty() {
         let body = if multiline {
@@ -142,7 +188,12 @@ fn generate_interface(s: &RustStruct, ctx: &GeneratorContext) -> String {
         StructShape::Newtype if s.fields.len() == 1 => rust_to_typescript(&s.fields[0].ty, ctx),
         StructShape::Tuple => tuple(s.fields.iter().map(|f| &f.ty), ctx),
         _ => {
-            let body = object(&s.fields, None, true, ctx);
+            let tag = ctx
+                .info
+                .get(&s.name)
+                .and_then(|info| info.tag.as_ref())
+                .map(|(key, value)| format!("{}: {}", property(key), literal(value)));
+            let body = object(&s.fields, tag, true, ctx);
             if !s.fields.iter().any(|f| f.is_flatten) {
                 return format!("export interface {name} {body}\n");
             }
@@ -158,9 +209,15 @@ fn generate_enum_type(e: &RustEnum, ctx: &GeneratorContext) -> String {
         return format!("export type {name} = never;\n");
     }
     let mut out = format!("export type {name} =");
-    for variant in &e.variants {
+    let info = ctx.info.get(&e.name);
+    for (index, variant) in e.variants.iter().enumerate() {
+        let repr = if info.is_some_and(|info| info.untagged.contains(&index)) {
+            &EnumRepresentation::Untagged
+        } else {
+            &e.representation
+        };
         out.push_str("\n  | ");
-        out.push_str(&generate_variant(variant, &e.representation, ctx));
+        out.push_str(&generate_variant(variant, repr, ctx));
     }
     out.push_str(";\n");
     out

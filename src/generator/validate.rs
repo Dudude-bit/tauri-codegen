@@ -22,12 +22,21 @@ impl GeneratorContext {
         structs: &[RustStruct],
         enums: &[RustEnum],
         aliases: &[RustTypeAlias],
+        info: std::collections::HashMap<String, crate::parser::type_parser::ModelInfo>,
+        unresolved: impl Iterator<Item = String>,
     ) -> Result<Self> {
         let mut ctx = Self::new(naming);
+        ctx.info = info;
+        ctx.unresolved.extend(unresolved);
         ctx.strict = true;
         for s in structs {
             ctx.register_type(&s.name);
-            field_names(&s.name, &s.fields, None)?;
+            let tag = ctx
+                .info
+                .get(&s.name)
+                .and_then(|info| info.tag.as_ref())
+                .map(|(tag, _)| tag.as_str());
+            field_names(&s.name, &s.fields, tag)?;
         }
         for e in enums {
             ctx.register_enum(&e.name);
@@ -43,7 +52,12 @@ impl GeneratorContext {
                 }
                 _ => None,
             };
-            for variant in &e.variants {
+            for (i, variant) in e.variants.iter().enumerate() {
+                let tag = tag.filter(|_| {
+                    !ctx.info
+                        .get(&e.name)
+                        .is_some_and(|info| info.untagged.contains(&i))
+                });
                 if let VariantData::Struct(fields) = &variant.data {
                     field_names(&e.name, fields, tag)?;
                 }
@@ -51,6 +65,7 @@ impl GeneratorContext {
         }
         for alias in aliases {
             ctx.register_type(&alias.name);
+            ctx.aliases.insert(alias.name.clone(), alias.clone());
         }
         let mut names = HashSet::new();
         for ty in &ctx.custom_types {
@@ -60,6 +75,26 @@ impl GeneratorContext {
                 names.insert(name.clone()),
                 "Duplicate TypeScript type name '{name}'"
             );
+        }
+
+        let generics = structs
+            .iter()
+            .flat_map(|s| &s.generics)
+            .chain(enums.iter().flat_map(|e| &e.generics))
+            .chain(aliases.iter().flat_map(|a| &a.generics));
+        names.extend(
+            ["Record", "Partial", "Extract", "Promise", &ctx.channel_type]
+                .into_iter()
+                .map(String::from),
+        );
+        for param in generics {
+            ctx.generic_names.entry(param.clone()).or_insert_with(|| {
+                let mut name = super::names::type_binding(param.clone());
+                while !names.insert(name.clone()) {
+                    name.insert(0, '_');
+                }
+                name
+            });
         }
 
         let mut functions = HashSet::new();

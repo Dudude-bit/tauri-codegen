@@ -297,7 +297,7 @@ fn parse_return_type(return_type: &ReturnType, scope: &TypeScope<'_>) -> Option<
             let rust_type = parse_in_scope(ty, &Default::default(), scope);
             match rust_type {
                 RustType::Unit => None,
-                _ => Some(rust_type),
+                _ => Some(rust_type.as_command_result().unwrap_or(rust_type)),
             }
         }
     }

@@ -64,7 +64,8 @@ pub fn collect_channel_type_aliases(
     for cmd in commands {
         let pascal_cmd = to_pascal_case(&cmd.name);
         for arg in &cmd.args {
-            if let RustType::Channel(inner) = &arg.ty {
+            let resolved = ctx.expand_alias(&arg.ty);
+            if let RustType::Channel(inner) = resolved.as_ref().unwrap_or(&arg.ty) {
                 let pascal_arg = to_pascal_case(&arg.name);
                 aliases.push((
                     binding(format!("{pascal_cmd}{pascal_arg}ChannelType")),
@@ -127,7 +128,11 @@ fn generate_command_function(cmd: &TauriCommand, ctx: &GeneratorContext) -> Stri
     let ret = cmd
         .return_type
         .as_ref()
-        .map(|ty| rust_to_typescript(ty, ctx))
+        .map(|ty| match ty {
+            RustType::Unit => "void".into(),
+            RustType::Result(ok) if **ok == RustType::Unit => "void".into(),
+            _ => rust_to_typescript(ty, ctx),
+        })
         .unwrap_or_else(|| "void".into());
     let promise = ctx.builtin("Promise");
     let wire = literal(&cmd.name);

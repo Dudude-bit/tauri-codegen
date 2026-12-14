@@ -62,6 +62,14 @@ impl Attrs {
         parsed
     }
 
+    pub fn resolve_adapter(&mut self, scope: &crate::resolver::TypeScope<'_>) {
+        if let Some(adapter) = &self.with {
+            if let Ok(path) = syn::parse_str::<syn::Path>(adapter) {
+                self.with = scope.resolve(&path);
+            }
+        }
+    }
+
     pub fn wire_type(&self, ty: RustType) -> RustType {
         let Some(adapter) = self
             .with
@@ -118,6 +126,16 @@ impl Attrs {
 }
 
 fn value(meta: &Meta) -> Option<String> {
+    if let Meta::List(list) = meta {
+        let items = list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .ok()?;
+        return items
+            .iter()
+            .find(|m| m.path().is_ident("serialize"))
+            .or_else(|| items.iter().find(|m| m.path().is_ident("deserialize")))
+            .and_then(value);
+    }
     let Meta::NameValue(nv) = meta else {
         return None;
     };

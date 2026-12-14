@@ -13,7 +13,7 @@ mod type_paths;
 
 pub(crate) use type_paths::TypeScope;
 
-use crate::models::RustType;
+use crate::models::{RustType, RustTypeAlias};
 use crate::utils::simple_name;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -202,39 +202,33 @@ impl ModuleResolver {
         path
     }
 
-    /// Follow type aliases to their final base name. A cycle has no target.
-    pub fn resolve_alias_target(&self, name: &str, from_file: &Path) -> Option<String> {
-        self.alias_path(name, from_file)
-            .map(|p| simple_name(&p).to_owned())
+    pub(crate) fn expand_alias(&self, ty: &RustType, from: &Path) -> Option<RustType> {
+        let mut file = from;
+        RustTypeAlias::expand(ty, |name| {
+            let binding = self.lookup(name, file).ok()??;
+            let Definition::Alias(alias) = binding.definition? else {
+                return None;
+            };
+            file = binding.file;
+            Some((binding.key, alias, &self.details.get(binding.key)?.defaults))
+        })
     }
 
-    pub(crate) fn alias_path(&self, name: &str, from_file: &Path) -> Option<String> {
-        let mut seen = HashSet::new();
-        let mut file = from_file;
-        let mut target = name.to_owned();
-        while let Ok(Some(binding)) = self.lookup(&target, file) {
-            let Some(Definition::Alias(alias)) = binding.definition else {
-                break;
-            };
-            if !seen.insert(binding.key) {
-                return None;
+    /// Follow type aliases to their final base name. A cycle has no target.
+    pub fn resolve_alias_target(&self, name: &str, from_file: &Path) -> Option<String> {
+        let ty = self.expand_alias(&RustType::custom(name), from_file)?;
+        let name = match &ty {
+            RustType::Custom { name, .. } | RustType::Primitive(name) | RustType::Generic(name) => {
+                simple_name(name)
             }
-            file = binding.file;
-            target = match &alias.target {
-                RustType::Custom { name, .. }
-                | RustType::Primitive(name)
-                | RustType::Generic(name) => name.clone(),
-                _ => self
-                    .file_scope(file)?
-                    .type_aliases
-                    .get(&alias.name)?
-                    .clone(),
-            };
-            if target.starts_with("tauri::") {
-                break;
-            }
-        }
-        (!seen.is_empty()).then_some(target)
+            RustType::Vec(_) => "Vec",
+            RustType::Option(_) => "Option",
+            RustType::Result(_) => "Result",
+            RustType::HashMap { .. } => "HashMap",
+            RustType::Channel(_) => "Channel",
+            _ => return None,
+        };
+        Some(name.into())
     }
 }
 

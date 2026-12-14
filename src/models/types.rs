@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use super::RustType;
@@ -129,4 +131,55 @@ impl RustEnum {
             }
         }
     }
+}
+
+impl RustTypeAlias {
+    /// Follow the outer type only. Nested type arguments stay intact and
+    /// are substituted at each hop before looking up the next alias.
+    pub(crate) fn expand<'a>(
+        ty: &RustType,
+        mut lookup: impl FnMut(&str) -> Option<(&'a str, &'a Self, &'a BTreeMap<String, RustType>)>,
+    ) -> Option<RustType> {
+        let mut current = Cow::Borrowed(ty);
+        let mut seen = HashSet::new();
+        while let RustType::Custom { name, args } = current.as_ref() {
+            let Some((key, alias, defaults)) = lookup(name) else {
+                break;
+            };
+            if !seen.insert(key) {
+                return None;
+            }
+            current = Cow::Owned(alias.instantiate(args, defaults));
+        }
+        match current {
+            Cow::Owned(value) => Some(value),
+            Cow::Borrowed(_) => None,
+        }
+    }
+
+    fn instantiate(&self, args: &[RustType], defaults: &BTreeMap<String, RustType>) -> RustType {
+        let mut bindings = HashMap::<&str, RustType>::new();
+        for (i, name) in self.generics.iter().enumerate() {
+            if let Some(arg) = args.get(i) {
+                bindings.insert(name, arg.clone());
+            } else if let Some(default) = defaults.get(name) {
+                let mut ty = default.clone();
+                substitute(&mut ty, &bindings);
+                bindings.insert(name, ty);
+            }
+        }
+        let mut target = self.target.clone();
+        substitute(&mut target, &bindings);
+        target
+    }
+}
+
+fn substitute(ty: &mut RustType, bindings: &HashMap<&str, RustType>) {
+    ty.rewrite(&mut |ty| {
+        if let RustType::Generic(param) = ty {
+            if let Some(arg) = bindings.get(param.as_str()) {
+                *ty = arg.clone();
+            }
+        }
+    });
 }

@@ -55,7 +55,7 @@ pub(super) fn collect_models(
     };
     for cmd in commands {
         for ty in cmd.types() {
-            graph.visit(ty, &cmd.source_file);
+            graph.visit(ty, &cmd.source_file, None);
         }
     }
     graph.finish()
@@ -72,10 +72,15 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
-    fn visit(&mut self, ty: &RustType, from: &Path) {
+    fn visit(&mut self, ty: &RustType, from: &Path, owner: Option<&str>) {
         let mut names = BTreeSet::new();
         walk_custom_type_names(ty, &mut |name| {
-            names.insert(name);
+            if name != crate::known_types::SERIALIZED_RESULT
+                && owner != Some(name)
+                && (name != "Self" || owner.is_none())
+            {
+                names.insert(name);
+            }
         });
         for name in names {
             self.enqueue(name, from);
@@ -142,14 +147,21 @@ impl Graph<'_> {
         let mut declarations = Vec::new();
         let mut counts = HashMap::<String, usize>::new();
         while let Some((key, def)) = self.pending.pop() {
+            if let Some(info) = self.resolver.details.get(&key) {
+                for default in info.defaults.values() {
+                    self.visit(default, def.source(), Some(&key));
+                }
+            }
             match &def {
                 Definition::Struct(s) => {
                     for field in &s.fields {
-                        self.visit(&field.ty, &s.source_file);
+                        self.visit(&field.ty, &s.source_file, Some(&key));
                     }
                 }
-                Definition::Enum(e) => e.visit_types(|ty| self.visit(ty, &e.source_file)),
-                Definition::Alias(a) => self.visit(&a.target, &a.source_file),
+                Definition::Enum(e) => {
+                    e.visit_types(|ty| self.visit(ty, &e.source_file, Some(&key)))
+                }
+                Definition::Alias(a) => self.visit(&a.target, &a.source_file, Some(&key)),
             }
             *counts.entry(def.name().to_owned()).or_default() += 1;
             declarations.push((key, def));
@@ -174,6 +186,7 @@ impl Graph<'_> {
                         .clone(),
                 );
             }
+            def.bind_self(&key);
             if let Some(details) = self.resolver.details.get(&key) {
                 for msg in &details.warnings {
                     self.diag.warn(format!(
@@ -185,6 +198,15 @@ impl Graph<'_> {
                 info.insert(def.name().to_owned(), details.clone());
             }
             for name in names.iter().filter(|n| n.as_str() != def.name()) {
+                if let Some(details) = self.resolver.details.get(&key) {
+                    info.insert(
+                        name.clone(),
+                        ModelInfo {
+                            defaults: details.defaults.clone(),
+                            ..ModelInfo::default()
+                        },
+                    );
+                }
                 let generics = def.generics().to_vec();
                 let args = generics.iter().cloned().map(RustType::Generic).collect();
                 reexports.insert(

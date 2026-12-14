@@ -97,6 +97,9 @@ pub fn parse_types(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ModelInfo {
     pub warnings: Vec<String>,
+    pub defaults: std::collections::BTreeMap<String, crate::models::RustType>,
+    pub tag: Option<(String, String)>,
+    pub untagged: HashSet<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +115,39 @@ impl Definition {
             Self::Struct(s) => &s.name,
             Self::Enum(e) => &e.name,
             Self::Alias(a) => &a.name,
+        }
+    }
+
+    pub(crate) fn bind_self(&mut self, key: &str) {
+        use crate::models::RustType;
+        let name = self.name().to_owned();
+        let generics = self.generics().to_owned();
+        let mut bind = |ty: &mut RustType| {
+            if let RustType::Custom { name: path, args } = ty {
+                if path == "Self" {
+                    *args = generics.iter().cloned().map(RustType::Generic).collect();
+                    path.clone_from(&name);
+                } else if path == key {
+                    path.clone_from(&name);
+                }
+            }
+        };
+        match self {
+            Self::Struct(s) => s.fields.iter_mut().for_each(|f| f.ty.rewrite(&mut bind)),
+            Self::Enum(e) => {
+                for variant in &mut e.variants {
+                    match &mut variant.data {
+                        VariantData::Tuple(items) => {
+                            items.iter_mut().for_each(|ty| ty.rewrite(&mut bind))
+                        }
+                        VariantData::Struct(fields) => {
+                            fields.iter_mut().for_each(|f| f.ty.rewrite(&mut bind))
+                        }
+                        VariantData::Unit => {}
+                    }
+                }
+            }
+            Self::Alias(_) => {}
         }
     }
 
@@ -210,7 +246,7 @@ fn parse_items(
             {
                 Definition::Enum(parse_enum(e, source_file, scope, &mut info))
             }
-            Item::Type(t) => Definition::Alias(parse_alias(t, source_file, scope)),
+            Item::Type(t) => Definition::Alias(parse_alias(t, source_file, scope, &mut info)),
             Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
                     parse_items(
@@ -230,17 +266,34 @@ fn parse_items(
     }
 }
 
-fn generics(params: &syn::Generics) -> (Vec<String>, HashSet<String>) {
+fn generics(
+    params: &syn::Generics,
+    scope: &TypeScope<'_>,
+    info: &mut ModelInfo,
+) -> (Vec<String>, HashSet<String>) {
     let names: Vec<_> = params
         .type_params()
         .map(|p| crate::utils::rust_name(&p.ident))
         .collect();
     let lookup = names.iter().cloned().collect();
+    for param in params.type_params() {
+        if let Some(default) = &param.default {
+            info.defaults.insert(
+                crate::utils::rust_name(&param.ident),
+                parse_in_scope(default, &lookup, scope),
+            );
+        }
+    }
     (names, lookup)
 }
 
-fn parse_alias(item: &syn::ItemType, source: &Path, scope: &TypeScope<'_>) -> RustTypeAlias {
-    let (generics, params) = generics(&item.generics);
+fn parse_alias(
+    item: &syn::ItemType,
+    source: &Path,
+    scope: &TypeScope<'_>,
+    info: &mut ModelInfo,
+) -> RustTypeAlias {
+    let (generics, params) = generics(&item.generics, scope, info);
     RustTypeAlias {
         name: crate::utils::rust_name(&item.ident),
         generics,
@@ -292,7 +345,8 @@ fn parse_fields(
         .iter()
         .enumerate()
         .filter_map(|(index, field)| {
-            let attrs = Attrs::parse(&field.attrs);
+            let mut attrs = Attrs::parse(&field.attrs);
+            attrs.resolve_adapter(scope);
             if attrs.skip {
                 return None;
             }
@@ -326,8 +380,14 @@ fn parse_struct(
     scope: &TypeScope<'_>,
     info: &mut ModelInfo,
 ) -> RustStruct {
-    let (generics, params) = generics(&item.generics);
+    let (generics, params) = generics(&item.generics, scope, info);
     let attrs = Attrs::parse(&item.attrs);
+    if let Some(tag) = attrs.tag {
+        let value = attrs
+            .rename
+            .unwrap_or_else(|| crate::utils::rust_name(&item.ident));
+        info.tag = Some((tag, value));
+    }
     let fields = parse_fields(
         &item.fields,
         attrs.rename_all.as_deref(),
@@ -358,7 +418,7 @@ fn parse_enum(
     scope: &TypeScope<'_>,
     info: &mut ModelInfo,
 ) -> RustEnum {
-    let (generics, params) = generics(&item.generics);
+    let (generics, params) = generics(&item.generics, scope, info);
     let attrs = Attrs::parse(&item.attrs);
     let representation = match (attrs.untagged, attrs.tag, attrs.content) {
         (true, _, _) => EnumRepresentation::Untagged,
@@ -366,6 +426,7 @@ fn parse_enum(
         (_, Some(tag), None) => EnumRepresentation::Internal { tag },
         _ => EnumRepresentation::External,
     };
+    let mut index = 0;
     let variants = item
         .variants
         .iter()
@@ -374,6 +435,10 @@ fn parse_enum(
             if local.skip {
                 return None;
             }
+            if local.untagged {
+                info.untagged.insert(index);
+            }
+            index += 1;
             let raw = variant.ident.unraw().to_string();
             let renamed = local
                 .rename
@@ -394,7 +459,11 @@ fn parse_enum(
                     if unnamed.unnamed.len() > 1 && types.len() == 1 {
                         types = vec![crate::models::RustType::Tuple(types)];
                     }
-                    VariantData::Tuple(types)
+                    if unnamed.unnamed.len() == 1 && types.is_empty() {
+                        VariantData::Unit
+                    } else {
+                        VariantData::Tuple(types)
+                    }
                 }
                 Fields::Named(_) => VariantData::Struct(parse_fields(
                     &variant.fields,

@@ -27,7 +27,11 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
                 current = deeper;
             }
             let inner_ts = rust_to_typescript(current, ctx);
-            format!("{} | null", inner_ts)
+            if matches!(inner_ts.as_str(), "null" | "unknown") {
+                inner_ts
+            } else {
+                format!("{inner_ts} | null")
+            }
         }
 
         RustType::Result(ok) => {
@@ -52,7 +56,12 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
                 }
                 _ => "string".into(),
             };
-            format!("{}<{key_ts}, {value_ts}>", ctx.builtin("Record"))
+            let record = format!("{}<{key_ts}, {value_ts}>", ctx.builtin("Record"));
+            if matches!(key.as_ref(), RustType::Custom { .. } | RustType::Generic(_)) {
+                format!("{}<{record}>", ctx.builtin("Partial"))
+            } else {
+                record
+            }
         }
 
         RustType::Tuple(types) => {
@@ -64,6 +73,13 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
             }
         }
 
+        RustType::Custom { name, args }
+            if name == known_types::SERIALIZED_RESULT && args.len() == 2 =>
+        {
+            let ok = rust_to_typescript(&args[0], ctx);
+            let err = rust_to_typescript(&args[1], ctx);
+            format!("{{ Ok: {ok} }} | {{ Err: {err} }}")
+        }
         RustType::Custom { name, args } => {
             if ctx.strict && !ctx.resolved(name) {
                 return "unknown".into();
@@ -78,10 +94,9 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
             }
         }
 
-        RustType::Generic(name) => {
-            super::names::type_binding(name.trim_start_matches("r#").to_owned())
-        }
+        RustType::Generic(name) => ctx.generic_name(name),
 
+        RustType::Unit if ctx.strict => "null".to_string(),
         RustType::Unit => "void".to_string(),
 
         RustType::Unknown(desc) => {

@@ -59,6 +59,15 @@ pub(crate) const JIFF_STRING_TYPES: &[&str] = &[
 /// Types that serialize to numbers
 pub const EXTERNAL_NUMBER_TYPES: &[&str] = &["Duration"];
 
+// Retain both arms of a Result in serialized values. Only command returns
+// unwrap the success arm at the IPC boundary.
+pub(crate) const SERIALIZED_RESULT: &str = "::core::result::Result";
+
+pub(crate) fn injected(path: &str) -> bool {
+    path == "tauri::ipc::Request"
+        || (!path.starts_with("crate::") && is_tauri_special_type(crate::utils::simple_name(path)))
+}
+
 /// serde_json::Value - any JSON value
 pub const JSON_VALUE_TYPE: &str = "Value";
 

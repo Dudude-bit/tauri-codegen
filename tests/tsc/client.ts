@@ -1,6 +1,6 @@
 import type { Channel } from "@tauri-apps/api/core";
-import { dispatch, getEvents, getUser, postChange, watch } from "./generated/client/commands";
-import type { Change, Event, Record, Timestamp, User, WatchOnEventChannelType } from "./generated/models/types";
+import { dispatch, fetchReport, getEvents, getUser, postChange, watch } from "./generated/client/commands";
+import type { Change, Event, Outcome, Record, Row, Timestamp, User, WatchOnEventChannelType } from "./generated/models/types";
 
 const at = "2026-12-14T19:00:00Z";
 const local: Timestamp = { seconds: 42 };
@@ -28,4 +28,19 @@ export function checkTypes() {
   postChange(7, change, at);
   // @ts-expect-error Jiff serializes to a string.
   const invalid: Promise<Timestamp> = result;
+}
+
+export function reports() {
+  const row: Row<string> = {
+    data: "ok",
+    meta: { data: { id: 1, name: "Ada" }, next: null },
+    status: { Ok: 200 },
+    done: null,
+    report: { kind: "message", code: 42, label: "ok" }
+  };
+  const events: Outcome[] = ["Done", { Other: [123] }, "custom"];
+  const results: Promise<Row<string>>[] = events.map(event => fetchReport(event));
+  // @ts-expect-error The Rust default type parameter is User.
+  row.meta.next = { data: "invalid", next: null };
+  return results;
 }

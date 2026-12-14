@@ -65,6 +65,34 @@ impl RustType {
         }
     }
 
+    pub(crate) fn rewrite(&mut self, visit: &mut impl FnMut(&mut Self)) {
+        match self {
+            Self::Custom { args, .. } | Self::Tuple(args) => {
+                for arg in args {
+                    arg.rewrite(visit);
+                }
+            }
+            Self::Vec(inner) | Self::Option(inner) | Self::Result(inner) | Self::Channel(inner) => {
+                inner.rewrite(visit)
+            }
+            Self::HashMap { key, value } => {
+                key.rewrite(visit);
+                value.rewrite(visit);
+            }
+            Self::Primitive(_) | Self::Generic(_) | Self::Unit | Self::Unknown(_) => {}
+        }
+        visit(self);
+    }
+
+    pub(crate) fn as_command_result(&self) -> Option<Self> {
+        match self {
+            Self::Custom { name, args } if name == crate::known_types::SERIALIZED_RESULT => {
+                args.first().map(|ok| Self::Result(Box::new(ok.clone())))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn uses_channel(&self) -> bool {
         let mut found = false;
         self.walk(&mut |ty| found |= matches!(ty, Self::Channel(_)));

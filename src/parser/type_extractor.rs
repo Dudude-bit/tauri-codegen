@@ -14,7 +14,8 @@ pub fn parse_type(ty: &Type) -> RustType {
 
 /// Parse a Rust type with known generic parameters from the parent struct/enum
 pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> RustType {
-    parse_in_scope(ty, generic_params, &ModuleResolver::new().root_scope())
+    let parsed = parse_in_scope(ty, generic_params, &ModuleResolver::new().root_scope());
+    parsed.as_command_result().unwrap_or(parsed)
 }
 
 pub(super) fn parse_in_scope(
@@ -73,9 +74,14 @@ pub(super) fn parse_in_scope(
                 "Option" => args
                     .next()
                     .map_or_else(missing, |ty| RustType::Option(Box::new(ty))),
-                "Result" => args
-                    .next()
-                    .map_or_else(missing, |ty| RustType::Result(Box::new(ty))),
+                "Result" => match (args.next(), args.next()) {
+                    (Some(ok), Some(err)) => RustType::Custom {
+                        name: crate::known_types::SERIALIZED_RESULT.into(),
+                        args: vec![ok, err],
+                    },
+                    (Some(ok), None) => RustType::Result(Box::new(ok)),
+                    _ => missing(),
+                },
                 "Channel" => args
                     .next()
                     .map_or_else(missing, |ty| RustType::Channel(Box::new(ty))),
