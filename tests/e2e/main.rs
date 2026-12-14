@@ -17,6 +17,7 @@ mod channels;
 mod errors;
 mod init;
 mod modules;
+mod output;
 mod path_qualified;
 mod recursive;
 mod rename_all;
@@ -24,5 +25,4 @@ mod serde_features;
 mod smart_pointers;
 mod snapshots;
 mod struct_shapes;
-
 mod wire;

@@ -32,15 +32,12 @@ fn run_generate(config_path: &std::path::Path, verbose: bool) -> Result<()> {
 
 /// Run the init command
 fn run_init(output_path: &std::path::Path, force: bool) -> Result<()> {
-    if output_path.exists() && !force {
-        anyhow::bail!(
-            "Configuration file already exists: {}. Use --force to overwrite.",
-            output_path.display()
-        );
-    }
-
     let config = Config::default_config();
-    config.save(output_path)?;
+    if force {
+        config.save(output_path)?;
+    } else {
+        config.save_new(output_path)?;
+    }
 
     println!("Created configuration file: {}", output_path.display());
     println!("\nEdit the file to configure:");

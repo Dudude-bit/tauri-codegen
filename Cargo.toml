@@ -58,12 +58,13 @@ heck = "0.5"
 unicode-ident = "1"
 serde_json = "1"
 
-# Directory traversal
+# File discovery and staged output
 walkdir = "2.4"
+same-file = "1"
+tempfile = "3.24.0"
 
 # Error handling
 anyhow = "1.0"
 
 [dev-dependencies]
-tempfile = "3.24.0"
 insta = "1"

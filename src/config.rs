@@ -68,41 +68,44 @@ impl Config {
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
 
         config.validate()?;
+        for dest in [&config.output.types_file, &config.output.commands_file] {
+            if dest.is_file() && same_file::is_same_file(path, dest)? {
+                anyhow::bail!(
+                    "Output would replace the loaded configuration: {}",
+                    path.display()
+                );
+            }
+        }
 
         Ok(config)
     }
 
     /// Validate the configuration (pure validation, no side effects)
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if !self.input.source_dir.exists() {
             anyhow::bail!(
                 "Source directory does not exist: {}",
                 self.input.source_dir.display()
             );
         }
+        anyhow::ensure!(
+            self.input.source_dir.is_dir(),
+            "Expected a source directory, got {}",
+            self.input.source_dir.display()
+        );
         Ok(())
     }
 
     /// Ensure output directories exist, creating them if necessary
     /// This should be called before writing output files.
     pub fn ensure_output_directories(&self) -> Result<()> {
-        // Note: create_dir_all is idempotent and handles race conditions
-        if let Some(parent) = self.output.types_file.parent() {
-            if !parent.as_os_str().is_empty() {
+        for path in [&self.output.types_file, &self.output.commands_file] {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent).with_context(|| {
                     format!("Failed to create output directory: {}", parent.display())
                 })?;
             }
         }
-
-        if let Some(parent) = self.output.commands_file.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create output directory: {}", parent.display())
-                })?;
-            }
-        }
-
         Ok(())
     }
 
@@ -125,13 +128,18 @@ impl Config {
 
     /// Save configuration to a TOML file
     pub fn save(&self, path: &Path) -> Result<()> {
-        let content =
-            toml::to_string_pretty(self).with_context(|| "Failed to serialize configuration")?;
+        self.write(path, true)
+    }
 
-        fs::write(path, content)
-            .with_context(|| format!("Failed to write config file: {}", path.display()))?;
+    /// Create a new configuration without ever replacing an existing file.
+    pub fn save_new(&self, path: &Path) -> Result<()> {
+        self.write(path, false)
+    }
 
-        Ok(())
+    fn write(&self, path: &Path, replace: bool) -> Result<()> {
+        let content = toml::to_string_pretty(self).context("Failed to serialize configuration")?;
+        crate::output::write_config(path, &content, replace)
+            .with_context(|| format!("Failed to write config file: {}", path.display()))
     }
 }
 

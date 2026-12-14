@@ -17,7 +17,7 @@ use crate::generator::{
     GeneratorContext,
 };
 use crate::known_types;
-use crate::models::{RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand};
+use crate::models::{RustType, TauriCommand};
 use crate::parser::{
     command_parser::{commands_in_scope, retain_bindings},
     type_parser::types_in_scope,
@@ -43,6 +43,7 @@ impl Pipeline {
     /// Run the full generation pipeline
     pub fn run(&self, config: &Config) -> Result<()> {
         let _diagnostics = crate::diagnostics::enter(self.diag);
+        config.validate()?;
 
         self.diag.debug(format!(
             "Scanning directory: {}",
@@ -145,13 +146,7 @@ impl Pipeline {
         ));
 
         // Step 6: Generate TypeScript files
-        self.generate_output(
-            config,
-            &commands,
-            &type_collection.structs,
-            &type_collection.enums,
-            &type_collection.aliases,
-        )?;
+        self.generate_output(config, &commands, &type_collection, &rust_files)?;
 
         self.diag.info("Done!");
 
@@ -237,24 +232,27 @@ impl Pipeline {
         &self,
         config: &Config,
         commands: &[TauriCommand],
-        filtered_structs: &[RustStruct],
-        filtered_enums: &[RustEnum],
-        aliases: &[RustTypeAlias],
+        models: &TypeCollectionResult,
+        sources: &[PathBuf],
     ) -> Result<()> {
+        let TypeCollectionResult {
+            structs,
+            enums,
+            aliases,
+            ..
+        } = models;
         let ctx = GeneratorContext::for_pipeline(
             config.naming.clone(),
             commands,
-            filtered_structs,
-            filtered_enums,
+            structs,
+            enums,
             aliases,
         )?;
         let channel_aliases = collect_channel_type_aliases(commands, &ctx);
         ctx.validate_channel_aliases(&channel_aliases)?;
-        config.ensure_output_directories()?;
 
         // Generate types.ts — append channel type aliases at the end
-        let mut types_content =
-            generate_types_file(filtered_structs, filtered_enums, aliases, &ctx);
+        let mut types_content = generate_types_file(structs, enums, aliases, &ctx);
         for (alias_name, inner_ts) in &channel_aliases {
             types_content.push_str(&format!("export type {} = {};\n", alias_name, inner_ts));
         }
@@ -262,36 +260,20 @@ impl Pipeline {
             types_content.push('\n');
         }
 
-        fs::write(&config.output.types_file, &types_content).with_context(|| {
-            format!(
-                "Failed to write types file: {}",
-                config.output.types_file.display()
-            )
-        })?;
-
-        self.diag
-            .info(format!("Generated: {}", config.output.types_file.display()));
-
-        // Generate commands.ts
-        let commands_content = generate_commands_file(
-            commands,
-            &config.output.types_file,
-            &config.output.commands_file,
-            &ctx,
-        );
-
-        fs::write(&config.output.commands_file, &commands_content).with_context(|| {
-            format!(
-                "Failed to write commands file: {}",
-                config.output.commands_file.display()
-            )
-        })?;
-
-        self.diag.info(format!(
-            "Generated: {}",
-            config.output.commands_file.display()
-        ));
-
+        config.ensure_output_directories()?;
+        let (types_path, commands_path) = crate::output::destinations(&config.output, sources)?;
+        let commands_content = generate_commands_file(commands, &types_path, &commands_path, &ctx);
+        let changed = crate::output::write_pair(
+            (&types_path, &types_content),
+            (&commands_path, &commands_content),
+        )?;
+        for (path, changed) in [&config.output.types_file, &config.output.commands_file]
+            .into_iter()
+            .zip(changed)
+        {
+            let action = if changed { "Generated" } else { "Unchanged" };
+            self.diag.info(format!("{action}: {}", path.display()));
+        }
         Ok(())
     }
 
