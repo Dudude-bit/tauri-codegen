@@ -303,6 +303,33 @@ fn local_timestamp_reached_only_via_inline_parent() {
 }
 
 #[test]
+fn unused_same_named_models_do_not_replace_resolved_declarations() {
+    let project = Project::with_source(
+        r#"
+        mod unused;
+        pub struct Timestamp { pub seconds: i64 }
+        #[tauri::command]
+        fn from_lib() -> Timestamp { todo!() }
+        mod commands {
+            pub struct Config { pub label: String }
+            #[tauri::command]
+            fn read() -> Config { todo!() }
+        }
+    "#,
+    );
+    project.add_source(
+        "main.rs",
+        "pub struct Timestamp { pub display: String } fn main() {}",
+    );
+    project.add_source("unused.rs", "pub struct Config { pub id: i64 }");
+    run_generate_ok(&project);
+    let types = std::fs::read_to_string(&project.types_out).unwrap();
+    assert!(types.contains("seconds: number;"), "{types}");
+    assert!(types.contains("label: string;"), "{types}");
+    assert!(!types.contains("display:"), "{types}");
+}
+
+#[test]
 fn crate_qualified_path_in_command_signature() {
     let project = Project::with_source(
         r#"

@@ -35,7 +35,12 @@ impl ModuleResolver {
             ..Default::default()
         };
 
-        self.index_module(&self.module_key(&scope, path), &syntax.items, &mut scope);
+        self.index_module(
+            &self.module_key(&scope, path),
+            &syntax.items,
+            path,
+            &mut scope,
+        );
         for name in scope.local_types.keys() {
             self.register_type_definition(name, path);
         }
@@ -49,7 +54,13 @@ impl ModuleResolver {
 
     /// Keep lexical imports separate. The existing file-level index still
     /// collects every definition reachable in a source file.
-    pub(super) fn index_module(&mut self, module: &str, items: &[Item], file: &mut FileScope) {
+    pub(super) fn index_module(
+        &mut self,
+        module: &str,
+        items: &[Item],
+        path: &Path,
+        file: &mut FileScope,
+    ) {
         let mut scope = FileScope::default();
         for item in items {
             match item {
@@ -80,7 +91,7 @@ impl ModuleResolver {
                 Item::Mod(m) => {
                     let child = format!("{module}::{}", m.ident);
                     if let Some((_, items)) = &m.content {
-                        self.index_module(&child, items, file);
+                        self.index_module(&child, items, path, file);
                     } else {
                         self.scopes.entry(child).or_default();
                     }
@@ -92,7 +103,8 @@ impl ModuleResolver {
         file.imports.extend(scope.imports.clone());
         file.wildcard_imports.extend(scope.wildcard_imports.clone());
         file.type_aliases.extend(scope.type_aliases.clone());
-        self.scopes.insert(module.to_owned(), scope);
+        self.scopes
+            .insert(module.to_owned(), (path.to_path_buf(), scope));
     }
 
     /// Register a type definition, avoiding duplicates

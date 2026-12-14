@@ -33,19 +33,24 @@ impl ModuleResolver {
         scope.module_path.join("::")
     }
 
-    pub(super) fn scoped_alias(&self, path: &str) -> Option<ResolutionResult> {
-        let (module, alias) = path.rsplit_once("::")?;
-        let target = self.member(module, alias, &mut HashMap::new())?;
-        if !target.starts_with("crate::") || crate::utils::simple_name(&target) == alias {
+    pub(super) fn scoped_type(&self, path: &str) -> Option<ResolutionResult> {
+        let (module, name) = path.rsplit_once("::")?;
+        let target = self.member(module, name, &mut HashMap::new())?;
+        let (owner, original) = target.rsplit_once("::")?;
+        let (source, scope) = self.scopes.get(owner)?;
+        if !scope.local_types.contains_key(original) {
             return None;
         }
-        let parts: Vec<_> = target.split("::").map(str::to_owned).collect();
-        Some(self.wrap_alias_if_needed(self.resolve_module_path(&parts), alias, &parts))
+        Some(if original == name {
+            ResolutionResult::Found(source.clone())
+        } else {
+            ResolutionResult::FoundWithAlias(source.clone(), original.to_owned())
+        })
     }
 
     pub(crate) fn for_items(items: &[Item]) -> Self {
         let mut resolver = Self::new();
-        resolver.index_module("crate", items, &mut FileScope::default());
+        resolver.index_module("crate", items, Path::new(""), &mut FileScope::default());
         resolver
     }
 
@@ -102,7 +107,7 @@ impl ModuleResolver {
         name: &str,
         seen: &mut HashMap<String, Option<String>>,
     ) -> Option<String> {
-        let scope = self.scopes.get(module)?;
+        let (_, scope) = self.scopes.get(module)?;
         let key = format!("{module}::{name}");
         if scope.local_types.contains_key(name) || self.scopes.contains_key(&key) {
             return Some(key);

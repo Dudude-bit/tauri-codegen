@@ -75,7 +75,7 @@ pub struct ImportedType {
 #[derive(Debug, Default)]
 pub struct ModuleResolver {
     // Unlike the file index, keep inline module imports separate here.
-    scopes: HashMap<String, FileScope>,
+    scopes: HashMap<String, (PathBuf, FileScope)>,
     /// File path -> FileScope
     pub(crate) files: HashMap<PathBuf, FileScope>,
     /// Type name -> list of files that define it
@@ -103,8 +103,8 @@ impl ModuleResolver {
 
     /// Resolve a type name in the context of a specific file
     pub fn resolve_type(&self, type_path: &str, from_file: &Path) -> ResolutionResult {
-        if let Some(alias) = self.scoped_alias(type_path) {
-            return alias;
+        if let Some(local) = self.scoped_type(type_path) {
+            return local;
         }
         let segments: Vec<&str> = type_path.split("::").filter(|s| !s.is_empty()).collect();
         let type_name = segments.last().copied().unwrap_or("");
