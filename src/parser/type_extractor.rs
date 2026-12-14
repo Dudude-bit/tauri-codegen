@@ -14,7 +14,8 @@ pub fn parse_type(ty: &Type) -> RustType {
 
 /// Parse a Rust type with known generic parameters from the parent struct/enum
 pub fn parse_type_with_context(ty: &Type, generic_params: &HashSet<String>) -> RustType {
-    parse_in_scope(ty, generic_params, &ModuleResolver::new().root_scope())
+    let parsed = parse_in_scope(ty, generic_params, &ModuleResolver::new().root_scope());
+    parsed.as_command_result().unwrap_or(parsed)
 }
 
 pub(super) fn parse_in_scope(
@@ -24,199 +25,110 @@ pub(super) fn parse_in_scope(
 ) -> RustType {
     let parse = |ty: &Type| parse_in_scope(ty, generic_params, scope);
     match ty {
-        Type::Path(type_path) => {
-            if let Some(segment) = type_path.path.segments.last() {
-                let name = segment.ident.to_string();
+        Type::Path(ty) => {
+            let Some(segment) = ty.path.segments.last() else {
+                return RustType::Unknown("unknown path".into());
+            };
+            if ty.path.is_ident("Self") {
+                return RustType::custom("Self");
+            }
+            let ident = crate::utils::rust_name(&segment.ident);
+            if ty.path.get_ident().is_some() && generic_params.contains(&ident) {
+                return RustType::Generic(ident);
+            }
 
-                // First check if it's a known generic parameter from the context
-                if type_path.path.get_ident().is_some() && generic_params.contains(&name) {
-                    return RustType::Generic(name);
-                }
+            let origin = scope.resolve(&ty.path);
+            let resolved = origin.as_deref().unwrap_or(&ident);
+            let name = crate::utils::simple_name(resolved);
+            let mut args = type_args(&segment.arguments).map(parse);
+            let custom = |args| RustType::Custom {
+                name: scope.reference(&ty.path, resolved),
+                args,
+            };
+            // Lexically visible declarations win over name-only compatibility
+            // mappings such as Value, Channel, Duration and even String.
+            if !crate::known_types::known_origin(resolved) {
+                return custom(args.collect());
+            }
+            if resolved.starts_with("tauri::") && crate::known_types::injected(resolved) {
+                return RustType::custom(resolved);
+            }
+            if matches!(resolved, "std::time::Duration" | "core::time::Duration") {
+                return RustType::Primitive("std::time::Duration".into());
+            }
+            if matches!(name, "str" | "char") {
+                return RustType::Primitive("String".into());
+            }
+            if is_primitive_type(name)
+                || JIFF_STRING_TYPES.contains(&resolved)
+                || EXTERNAL_STRING_TYPES.contains(&name)
+                || is_external_number_type(name)
+                || name == JSON_VALUE_TYPE
+                || name == BYTES_TYPE
+            {
+                return RustType::Primitive(name.to_owned());
+            }
 
-                // Check if it's a known primitive type
-                if is_primitive_type(&name) {
-                    // Special handling for str which maps to String
-                    let normalized = if name == "str" || name == "char" {
-                        "String".to_string()
-                    } else {
-                        name.clone()
-                    };
-                    return RustType::Primitive(normalized);
-                }
-
-                let origin = scope.resolve(&type_path.path);
-                let resolved = origin.as_deref().unwrap_or(&name);
-                if JIFF_STRING_TYPES.contains(&resolved) {
-                    return RustType::Primitive(crate::utils::simple_name(resolved).to_owned());
-                }
-                if EXTERNAL_STRING_TYPES.contains(&name.as_str())
-                    && !resolved.starts_with("crate::")
-                {
-                    return RustType::Primitive(name);
-                }
-
-                // Check if it's a known external type that serializes to number
-                if is_external_number_type(&name) {
-                    return RustType::Primitive(name);
-                }
-
-                // Special types
-                if name == JSON_VALUE_TYPE {
-                    return RustType::Primitive(name);
-                }
-                if name == BYTES_TYPE {
-                    return RustType::Primitive(name);
-                }
-
-                // Generic container types
-                match name.as_str() {
-                    "Vec" => {
-                        if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Vec(Box::new(parse(&inner)))
-                        } else {
-                            RustType::Unknown("Vec<?>".to_string())
-                        }
-                    }
-                    "Option" => {
-                        if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Option(Box::new(parse(&inner)))
-                        } else {
-                            RustType::Unknown("Option<?>".to_string())
-                        }
-                    }
-                    "Result" => {
-                        if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Result(Box::new(parse(&inner)))
-                        } else {
-                            RustType::Unknown("Result<?>".to_string())
-                        }
-                    }
-                    "Channel" => {
-                        if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Channel(Box::new(parse(&inner)))
-                        } else {
-                            RustType::Unknown("Channel<?>".to_string())
-                        }
-                    }
-
-                    "HashMap" | "BTreeMap" => {
-                        if let Some((key, value)) = extract_two_generics(&segment.arguments) {
-                            RustType::HashMap {
-                                key: Box::new(parse(&key)),
-                                value: Box::new(parse(&value)),
-                            }
-                        } else {
-                            RustType::Unknown("HashMap<?, ?>".to_string())
-                        }
-                    }
-
-                    // Transparent smart-pointer / wrapper containers: serde (and Tauri's JSON
-                    // bridge) serialize the inner type unchanged, so the TypeScript output
-                    // should reflect the inner type too. Cow<'a, T> is handled by skipping
-                    // the leading lifetime argument when extracting the type parameter.
-                    "Box" | "Rc" | "Arc" | "Cow" => {
-                        if let Some(inner) = extract_first_type_arg(&segment.arguments) {
-                            parse(&inner)
-                        } else {
-                            RustType::Unknown(format!("{}<?>", name))
-                        }
-                    }
-
-                    // Custom types (not a known generic param). Generic
-                    // arguments on the final path segment (e.g. `Page<User>`)
-                    // propagate into `Custom.args` so command signatures
-                    // carry the concrete instantiation through to TS.
-                    _ => {
-                        let full_name = scope.reference(&type_path.path, resolved);
-
-                        let args = match &segment.arguments {
-                            PathArguments::AngleBracketed(angle) => angle
-                                .args
-                                .iter()
-                                .filter_map(|arg| match arg {
-                                    GenericArgument::Type(ty) => Some(parse(ty)),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>(),
-                            _ => Vec::new(),
-                        };
-
-                        RustType::Custom {
-                            name: full_name,
-                            args,
-                        }
-                    }
-                }
-            } else {
-                RustType::Unknown("unknown path".to_string())
+            let missing = || RustType::Unknown(format!("{name}<?>"));
+            match name {
+                "Vec" | "VecDeque" | "HashSet" | "BTreeSet" => args
+                    .next()
+                    .map_or_else(missing, |ty| RustType::Vec(Box::new(ty))),
+                "Option" => args
+                    .next()
+                    .map_or_else(missing, |ty| RustType::Option(Box::new(ty))),
+                "Result" => match (args.next(), args.next()) {
+                    (Some(ok), Some(err)) => RustType::Custom {
+                        name: crate::known_types::SERIALIZED_RESULT.into(),
+                        args: vec![ok, err],
+                    },
+                    (Some(ok), None) => RustType::Result(Box::new(ok)),
+                    _ => missing(),
+                },
+                "Channel" => RustType::Channel(Box::new(
+                    args.next()
+                        .unwrap_or_else(|| RustType::Primitive(JSON_VALUE_TYPE.into())),
+                )),
+                "PhantomData" => RustType::Primitive("PhantomData".into()),
+                "HashMap" | "BTreeMap" => match (args.next(), args.next()) {
+                    (Some(key), Some(value)) => RustType::HashMap {
+                        key: Box::new(key),
+                        value: Box::new(value),
+                    },
+                    _ => RustType::Unknown(format!("{name}<?, ?>")),
+                },
+                "Box" | "Rc" | "Arc" | "Cow" => args.next().unwrap_or_else(missing),
+                _ => custom(args.collect()),
             }
         }
-
-        Type::Tuple(tuple) => {
-            if tuple.elems.is_empty() {
-                RustType::Unit
-            } else {
-                let types = tuple.elems.iter().map(parse).collect();
-                RustType::Tuple(types)
-            }
-        }
-
-        Type::Reference(reference) => {
-            // For references, we parse the inner type
-            parse(&reference.elem)
-        }
-
-        Type::Slice(slice) => {
-            // Treat slices like Vec
-            RustType::Vec(Box::new(parse(&slice.elem)))
-        }
-
-        // Unsupported shapes get a dedicated category so the caller can
-        // surface a specific diagnostic instead of "Unknown(<opaque Debug>)".
-        Type::TraitObject(_) => RustType::Unknown("dyn Trait".to_string()),
-        Type::ImplTrait(_) => RustType::Unknown("impl Trait".to_string()),
-        Type::BareFn(_) => RustType::Unknown("fn pointer".to_string()),
-        Type::Ptr(_) => RustType::Unknown("raw pointer".to_string()),
-        Type::Array(_) => RustType::Unknown("fixed-size array".to_string()),
-
-        _ => RustType::Unknown(format!("{:?}", ty)),
+        Type::Tuple(tuple) if tuple.elems.is_empty() => RustType::Unit,
+        Type::Tuple(tuple) => RustType::Tuple(tuple.elems.iter().map(parse).collect()),
+        Type::Reference(reference) => parse(&reference.elem),
+        Type::Paren(paren) => parse(&paren.elem),
+        Type::Group(group) => parse(&group.elem),
+        Type::Slice(slice) => RustType::Vec(Box::new(parse(&slice.elem))),
+        Type::Array(array) => RustType::Vec(Box::new(parse(&array.elem))),
+        Type::TraitObject(_) => RustType::Unknown("dyn Trait".into()),
+        Type::ImplTrait(_) => RustType::Unknown("impl Trait".into()),
+        Type::BareFn(_) => RustType::Unknown("fn pointer".into()),
+        Type::Ptr(_) => RustType::Unknown("raw pointer".into()),
+        Type::Macro(_) => RustType::Unknown("type macro".into()),
+        Type::Never(_) => RustType::Unknown("never".into()),
+        Type::Infer(_) => RustType::Unknown("inferred type".into()),
+        _ => RustType::Unknown("unsupported type".into()),
     }
 }
 
-/// Extract a single generic type argument (for Vec<T>, Option<T>)
-fn extract_single_generic(args: &PathArguments) -> Option<Type> {
-    if let PathArguments::AngleBracketed(angle) = args {
-        if let Some(GenericArgument::Type(ty)) = angle.args.first() {
-            return Some(ty.clone());
-        }
-    }
-    None
-}
-
-/// Extract the first type argument, skipping lifetimes and const generics.
-/// Needed for wrappers like Cow<'a, T> where the first arg is a lifetime.
-fn extract_first_type_arg(args: &PathArguments) -> Option<Type> {
-    if let PathArguments::AngleBracketed(angle) = args {
-        for arg in &angle.args {
-            if let GenericArgument::Type(ty) = arg {
-                return Some(ty.clone());
-            }
-        }
-    }
-    None
-}
-
-/// Extract two generic type arguments (for HashMap<K, V>)
-fn extract_two_generics(args: &PathArguments) -> Option<(Type, Type)> {
-    if let PathArguments::AngleBracketed(angle) = args {
-        let mut iter = angle.args.iter();
-        if let (Some(GenericArgument::Type(first)), Some(GenericArgument::Type(second))) =
-            (iter.next(), iter.next())
-        {
-            return Some((first.clone(), second.clone()));
-        }
-    }
-    None
+// A lifetime may precede the first type, e.g. Cow<'a, str>.
+fn type_args(args: &PathArguments) -> impl Iterator<Item = &Type> {
+    let angle = match args {
+        PathArguments::AngleBracketed(args) => Some(&args.args),
+        _ => None,
+    };
+    angle.into_iter().flatten().filter_map(|arg| match arg {
+        GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

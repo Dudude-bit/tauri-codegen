@@ -7,6 +7,50 @@ fn test_path() -> PathBuf {
     PathBuf::from("test.rs")
 }
 
+#[test]
+fn resolver_collects_from_the_supplied_source_even_without_a_disk_copy() {
+    let path = PathBuf::from("virtual/lib.rs");
+    let mut resolver = ModuleResolver::new();
+    resolver
+        .parse_file(
+            &path,
+            "pub struct Model { pub n: u8 }",
+            std::path::Path::new("virtual"),
+        )
+        .unwrap();
+    let commands =
+        crate::parser::parse_commands("#[tauri::command] fn read() -> Model { todo!() }", &path)
+            .unwrap();
+    let result =
+        collect::collect_reachable_types(&commands, &resolver, None, &Diagnostics::default());
+    assert_eq!(result.structs.len(), 1);
+    assert_eq!(result.structs[0].fields[0].name, "n");
+}
+
+#[test]
+fn pipeline_restores_the_callers_diagnostics_on_failure() {
+    crate::diagnostics::install(Diagnostics::new(false));
+    let mut config = Config::default_config();
+    let dir = tempfile::tempdir().unwrap();
+    config.input.source_dir = dir.path().join("missing");
+    assert!(Pipeline::new(true).run(&config).is_err());
+    assert!(!crate::diagnostics::current().verbose());
+}
+
+#[test]
+fn expanded_command_markers_are_local_to_each_module() {
+    let code = r#"
+        mod internal { pub fn load(unused: bool) {} }
+        mod api {
+            pub fn load(id: u64) {}
+            pub use __cmd__load;
+        }
+    "#;
+    let commands = crate::parser::parse_expanded_commands(code, &test_path()).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].args[0].name, "id");
+}
+
 fn write_file(path: &std::path::Path, content: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -364,7 +408,7 @@ fn parse_files_picks_up_macro_generated_commands_from_expanded_code() {
     config.input.source_dir = src_dir.clone();
 
     let pipeline = Pipeline::new(false);
-    let (commands, _resolver, _expanded_types) = pipeline
+    let (commands, _resolver) = pipeline
         .parse_files(&[raw_path], &config, Some(expanded_code))
         .expect("parse_files should succeed");
 
@@ -420,7 +464,7 @@ fn parse_files_keeps_source_path_when_command_exists_in_both() {
     config.input.source_dir = src_dir.clone();
 
     let pipeline = Pipeline::new(false);
-    let (commands, _resolver, _expanded_types) = pipeline
+    let (commands, _resolver) = pipeline
         .parse_files(
             std::slice::from_ref(&raw_path),
             &config,

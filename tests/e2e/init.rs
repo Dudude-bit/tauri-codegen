@@ -99,3 +99,21 @@ fn init_force_overwrites_existing_config() {
     assert_ne!(new_content, "stale");
     assert!(new_content.contains("[input]"));
 }
+
+#[cfg(unix)]
+#[test]
+fn init_does_not_follow_dangling_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("tauri-codegen.toml");
+    let target = root.join("elsewhere");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let output = Command::new(binary_path())
+        .current_dir(root)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!target.exists());
+    assert!(path.is_symlink());
+}

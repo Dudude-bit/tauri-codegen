@@ -362,36 +362,18 @@ fn test_serde_rename_all_on_struct_fields() {
 #[test]
 fn test_apply_rename_all_all_conventions_for_fields() {
     let field = "user_id";
+    assert_eq!(rename_field(field, Some("lowercase")).unwrap(), "user_id");
+    assert_eq!(rename_field(field, Some("UPPERCASE")).unwrap(), "USER_ID");
+    assert_eq!(rename_field(field, Some("camelCase")).unwrap(), "userId");
+    assert_eq!(rename_field(field, Some("PascalCase")).unwrap(), "UserId");
+    assert_eq!(rename_field(field, Some("snake_case")).unwrap(), "user_id");
     assert_eq!(
-        apply_rename_all(field, &Some("lowercase".into())).unwrap(),
-        "user_id"
-    );
-    assert_eq!(
-        apply_rename_all(field, &Some("UPPERCASE".into())).unwrap(),
+        rename_field(field, Some("SCREAMING_SNAKE_CASE")).unwrap(),
         "USER_ID"
     );
+    assert_eq!(rename_field(field, Some("kebab-case")).unwrap(), "user-id");
     assert_eq!(
-        apply_rename_all(field, &Some("camelCase".into())).unwrap(),
-        "userId"
-    );
-    assert_eq!(
-        apply_rename_all(field, &Some("PascalCase".into())).unwrap(),
-        "UserId"
-    );
-    assert_eq!(
-        apply_rename_all(field, &Some("snake_case".into())).unwrap(),
-        "user_id"
-    );
-    assert_eq!(
-        apply_rename_all(field, &Some("SCREAMING_SNAKE_CASE".into())).unwrap(),
-        "USER_ID"
-    );
-    assert_eq!(
-        apply_rename_all(field, &Some("kebab-case".into())).unwrap(),
-        "user-id"
-    );
-    assert_eq!(
-        apply_rename_all(field, &Some("SCREAMING-KEBAB-CASE".into())).unwrap(),
+        rename_field(field, Some("SCREAMING-KEBAB-CASE")).unwrap(),
         "USER-ID"
     );
 }
@@ -400,50 +382,47 @@ fn test_apply_rename_all_all_conventions_for_fields() {
 fn test_apply_rename_all_all_conventions_for_variants() {
     let variant = "GetUser";
     assert_eq!(
-        apply_rename_all(variant, &Some("lowercase".into())).unwrap(),
+        rename_variant(variant, Some("lowercase")).unwrap(),
         "getuser"
     );
     assert_eq!(
-        apply_rename_all(variant, &Some("UPPERCASE".into())).unwrap(),
+        rename_variant(variant, Some("UPPERCASE")).unwrap(),
         "GETUSER"
     );
     assert_eq!(
-        apply_rename_all(variant, &Some("camelCase".into())).unwrap(),
+        rename_variant(variant, Some("camelCase")).unwrap(),
         "getUser"
     );
     assert_eq!(
-        apply_rename_all(variant, &Some("PascalCase".into())).unwrap(),
+        rename_variant(variant, Some("PascalCase")).unwrap(),
         "GetUser"
     );
     assert_eq!(
-        apply_rename_all(variant, &Some("snake_case".into())).unwrap(),
+        rename_variant(variant, Some("snake_case")).unwrap(),
         "get_user"
     );
     assert_eq!(
-        apply_rename_all(variant, &Some("SCREAMING_SNAKE_CASE".into())).unwrap(),
+        rename_variant(variant, Some("SCREAMING_SNAKE_CASE")).unwrap(),
         "GET_USER"
     );
     assert_eq!(
-        apply_rename_all(variant, &Some("kebab-case".into())).unwrap(),
+        rename_variant(variant, Some("kebab-case")).unwrap(),
         "get-user"
     );
     assert_eq!(
-        apply_rename_all(variant, &Some("SCREAMING-KEBAB-CASE".into())).unwrap(),
+        rename_variant(variant, Some("SCREAMING-KEBAB-CASE")).unwrap(),
         "GET-USER"
     );
 }
 
 #[test]
 fn test_apply_rename_all_none_returns_none() {
-    assert_eq!(apply_rename_all("user_id", &None), None);
+    assert_eq!(rename_field("user_id", None), None);
 }
 
 #[test]
 fn test_apply_rename_all_unknown_convention_falls_back_to_original() {
-    assert_eq!(
-        apply_rename_all("user_id", &Some("bogus".into())).unwrap(),
-        "user_id"
-    );
+    assert_eq!(rename_field("user_id", Some("bogus")).unwrap(), "user_id");
 }
 
 #[test]

@@ -1,0 +1,8 @@
+{
+  "name": "tauri-codegen-client-test",
+  "private": true,
+  "devDependencies": {
+    "@tauri-apps/api": "^2",
+    "typescript": "^5"
+  }
+}

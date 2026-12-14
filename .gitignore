@@ -18,6 +18,9 @@ Thumbs.db
 
 # Test artifacts
 /test-project/src/
+/tests/tsc/dist/
+/tests/tsc/generated/
+/tests/tsc/node_modules/
 
 # Mise
 .mise.local.toml

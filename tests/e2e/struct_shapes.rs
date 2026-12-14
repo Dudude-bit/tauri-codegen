@@ -122,7 +122,7 @@ fn serde_default_makes_field_optional() {
     let types = types_for(
         r#"
         use serde::{Deserialize, Serialize};
-        fn default_retries() -> i32 { 3 }
+        fn default_retries() -> Option<i32> { Some(3) }
         #[derive(Serialize, Deserialize)]
         pub struct Config {
             pub name: String,
@@ -137,11 +137,11 @@ fn serde_default_makes_field_optional() {
     );
     assert!(types.contains("name: string;"), "{types}");
     assert!(
-        types.contains("theme?: string;"),
+        types.contains("theme?: string | null;"),
         "serde(default) must make theme optional, got:\n{types}"
     );
     assert!(
-        types.contains("retries?: number;"),
+        types.contains("retries?: number | null;"),
         "serde(default = fn) must make retries optional, got:\n{types}"
     );
 }

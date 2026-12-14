@@ -60,7 +60,14 @@ fn pascal_case() {
 
 #[test]
 fn snake_case_transform_on_camel_input() {
-    // Starting from a camelCase field, snake_case should rewrite it.
+    #[allow(non_snake_case)]
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    struct Thing {
+        userId: i32,
+    }
+    let json = serde_json::to_value(Thing { userId: 4 }).unwrap();
+    assert_eq!(json["userId"], 4);
     let types = types_for(
         r#"
         use serde::{Deserialize, Serialize};
@@ -71,7 +78,8 @@ fn snake_case_transform_on_camel_input() {
         fn x() -> Result<Thing, String> { todo!() }
         "#,
     );
-    assert!(types.contains("user_id: number"), "{types}");
+    let key = json.as_object().unwrap().keys().next().unwrap();
+    assert!(types.contains(&format!("{key}: number")), "{types}");
 }
 
 #[test]
@@ -95,10 +103,7 @@ fn screaming_snake_and_kebab() {
         types.contains("USER_ID: number"),
         "SCREAMING_SNAKE:\n{types}"
     );
-    assert!(
-        types.contains(r#""user-id": number"#) || types.contains("user-id: number"),
-        "kebab:\n{types}"
-    );
+    assert!(types.contains(r#""user-id": number"#), "kebab:\n{types}");
 }
 
 #[test]
@@ -133,8 +138,15 @@ fn field_rename_overrides_container_rename_all() {
 
 #[test]
 fn snake_case_handles_acronyms_correctly() {
-    // Regression: `HTTPServer` must become `http_server`, not
-    // `h_t_t_p_server`. Affects every variant name with an acronym.
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    #[allow(clippy::upper_case_acronyms)]
+    enum Msg {
+        HTTPServer,
+        URLParser,
+        XMLHttp,
+        ParseJSON,
+    }
     let project = Project::with_source(
         r#"
         use serde::{Deserialize, Serialize};
@@ -147,10 +159,15 @@ fn snake_case_handles_acronyms_correctly() {
     );
     run_generate_ok(&project);
     let types = std::fs::read_to_string(&project.types_out).unwrap();
-    assert!(types.contains(r#""http_server""#), "HTTPServer:\n{types}");
-    assert!(types.contains(r#""url_parser""#), "URLParser:\n{types}");
-    assert!(types.contains(r#""xml_http""#), "XMLHttp:\n{types}");
-    assert!(types.contains(r#""parse_json""#), "ParseJSON:\n{types}");
+    for msg in [
+        Msg::HTTPServer,
+        Msg::URLParser,
+        Msg::XMLHttp,
+        Msg::ParseJSON,
+    ] {
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(types.contains(&json), "{json} missing in {types}");
+    }
 }
 
 #[test]

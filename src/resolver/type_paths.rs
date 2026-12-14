@@ -1,14 +1,17 @@
 //! Resolve imported paths before reducing external types to their wire format.
 
-use super::{FileScope, ModuleResolver, ResolutionResult};
+use super::{FileScope, ModuleResolver, Origin};
 use crate::known_types::JIFF_STRING_TYPES;
+use crate::utils::rust_name;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+type Lookup = Result<Option<String>, Vec<PathBuf>>;
 use syn::Item;
 
 pub(crate) struct TypeScope<'a> {
     resolver: &'a ModuleResolver,
-    module: String,
+    pub(crate) module: String,
 }
 
 const BINARY_ROOT: &str = "crate::main.rs";
@@ -33,19 +36,11 @@ impl ModuleResolver {
         scope.module_path.join("::")
     }
 
-    pub(super) fn scoped_type(&self, path: &str) -> Option<ResolutionResult> {
-        let (module, name) = path.rsplit_once("::")?;
-        let target = self.member(module, name, &mut HashMap::new())?;
-        let (owner, original) = target.rsplit_once("::")?;
-        let (source, scope) = self.scopes.get(owner)?;
-        if !scope.local_types.contains_key(original) {
-            return None;
-        }
-        Some(if original == name {
-            ResolutionResult::Found(source.clone())
-        } else {
-            ResolutionResult::FoundWithAlias(source.clone(), original.to_owned())
-        })
+    pub(crate) fn canonical_name(&self, path: &str) -> Lookup {
+        let Some((module, name)) = path.rsplit_once("::") else {
+            return Ok(None);
+        };
+        self.member(module, name, &mut HashMap::new())
     }
 
     pub(crate) fn for_items(items: &[Item]) -> Self {
@@ -71,34 +66,42 @@ impl ModuleResolver {
         }
     }
 
-    fn resolve_path_in(
+    pub(super) fn resolve_path_in(
         &self,
         module: &str,
         path: &[String],
         seen: &mut HashMap<String, Option<String>>,
-    ) -> Option<String> {
-        let (first, rest) = path.split_first()?;
+    ) -> Lookup {
+        let Some((first, rest)) = path.split_first() else {
+            return Ok(None);
+        };
         let mut current = match first.as_str() {
-            "" => return Some(rest.join("::")),
+            "" => return Ok(Some(path.join("::"))),
             "crate" if module.starts_with(BINARY_ROOT) => BINARY_ROOT.into(),
             "crate" => "crate".into(),
             "self" => module.to_owned(),
-            "super" => module.rsplit_once("::")?.0.to_owned(),
+            "super" => match module.rsplit_once("::") {
+                Some((parent, _)) => parent.to_owned(),
+                None => return Ok(None),
+            },
             name => self
-                .member(module, name, seen)
+                .member(module, name, seen)?
                 .unwrap_or_else(|| name.to_owned()),
         };
         for name in rest {
             if name == "super" {
-                current = current.rsplit_once("::")?.0.to_owned();
-            } else if self.scopes.contains_key(&current) {
-                current = self.member(&current, name, seen)?;
+                let Some((parent, _)) = current.rsplit_once("::") else {
+                    return Ok(None);
+                };
+                current = parent.to_owned();
+            } else if let Some(member) = self.member(&current, name, seen)? {
+                current = member;
             } else {
                 current.push_str("::");
                 current.push_str(name);
             }
         }
-        Some(current)
+        Ok(Some(current))
     }
 
     fn member(
@@ -106,32 +109,89 @@ impl ModuleResolver {
         module: &str,
         name: &str,
         seen: &mut HashMap<String, Option<String>>,
-    ) -> Option<String> {
-        let (_, scope) = self.scopes.get(module)?;
+    ) -> Lookup {
+        self.visible_member(module, name, module, seen)
+    }
+
+    fn visible_member(
+        &self,
+        module: &str,
+        name: &str,
+        caller: &str,
+        seen: &mut HashMap<String, Option<String>>,
+    ) -> Lookup {
         let key = format!("{module}::{name}");
-        if scope.local_types.contains_key(name) || self.scopes.contains_key(&key) {
-            return Some(key);
-        }
-        if let Some(result) = seen.get(&key) {
-            return result.clone();
-        }
-        // Glob imports may refer back to each other. Visit each binding once.
-        seen.insert(key.clone(), None);
-        let result = if let Some(import) = scope.imports.get(name) {
-            self.resolve_path_in(module, &import.path, seen)
-        } else {
-            scope.wildcard_imports.iter().find_map(|path| {
-                let source = self.resolve_path_in(module, path, seen)?;
-                let candidate = format!("{source}::{name}");
-                if JIFF_STRING_TYPES.contains(&candidate.as_str()) {
-                    Some(candidate)
-                } else {
-                    self.member(&source, name, seen)
-                }
-            })
+        let Some(scope) = self.scopes.get(module) else {
+            return Ok(self.scopes.contains_key(&key).then_some(key));
         };
-        seen.insert(key, result.clone());
-        result
+        let binding = scope.names.get(name);
+        if let Some((access, origin)) = binding {
+            if !access.allows(module, caller) {
+                return Ok(None);
+            }
+            match origin {
+                Origin::Local => return Ok(Some(key)),
+                Origin::Ambiguous => return Err(vec![scope.file.clone()]),
+                Origin::Import(_) => {}
+            }
+        } else if self.scopes.contains_key(&key) && module == caller {
+            return Ok(Some(key));
+        }
+        // Cyclic public re-exports may return to a module through a different caller.
+        let lookup = if caller == module {
+            key
+        } else {
+            format!("{key}@{caller}")
+        };
+        if let Some(result) = seen.get(&lookup) {
+            return Ok(result.clone());
+        }
+        seen.insert(lookup.clone(), None);
+        let result = if let Some((_, Origin::Import(path))) = binding {
+            self.resolve_path_in(module, path, seen)?
+        } else {
+            let mut found = None;
+            for (access, path) in &scope.globs {
+                if !access.allows(module, caller) {
+                    continue;
+                }
+                let Some(source) = self.resolve_path_in(module, path, seen)? else {
+                    continue;
+                };
+                let source = source.trim_start_matches("::");
+                let candidate = format!("{source}::{name}");
+                let current = if JIFF_STRING_TYPES.contains(&candidate.as_str())
+                    || matches!(
+                        candidate.as_str(),
+                        "std::time::Duration"
+                            | "core::time::Duration"
+                            | "tauri::ipc::Channel"
+                            | "tauri::ipc::Request"
+                            | "tauri::command"
+                    ) {
+                    candidate
+                } else if let Some(member) = self.visible_member(source, name, module, seen)? {
+                    member
+                } else {
+                    continue;
+                };
+                if found.as_ref().is_some_and(|prev| *prev != current) {
+                    let sources = found
+                        .iter()
+                        .chain([&current])
+                        .filter_map(|item: &String| {
+                            let (module, _) = item.rsplit_once("::")?;
+                            self.scopes.get(module).map(|scope| scope.file.clone())
+                        })
+                        .collect();
+                    return Err(sources);
+                }
+                found = Some(current);
+            }
+            found
+        };
+        seen.insert(lookup, result.clone());
+        Ok(result)
     }
 }
 
@@ -139,34 +199,61 @@ impl TypeScope<'_> {
     pub(crate) fn child(&self, name: &syn::Ident) -> Self {
         Self {
             resolver: self.resolver,
-            module: format!("{}::{name}", self.module),
+            module: format!("{}::{}", self.module, rust_name(name)),
         }
     }
 
     pub(crate) fn reference(&self, path: &syn::Path, resolved: &str) -> String {
-        let parts: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-        if self.resolver.files.is_empty() || !resolved.starts_with("crate::") {
+        let parts: Vec<_> = path.segments.iter().map(|s| rust_name(&s.ident)).collect();
+        if self.resolver.files.is_empty() {
             return parts.join("::");
+        }
+        // A qualified path left outside crate:: was resolved in the
+        // originating module. A later root lookup must not rebind it.
+        if path.leading_colon.is_some()
+            || (resolved.contains("::") && !resolved.starts_with("crate::"))
+        {
+            return format!("::{}", resolved.trim_start_matches("::"));
+        }
+        if !resolved.contains("::")
+            && self
+                .resolver
+                .scopes
+                .get(&self.module)
+                .is_some_and(|scope| !scope.globs.is_empty())
+        {
+            // An unresolved glob may refer to a dependency that is not indexed.
+            // Never borrow an unrelated declaration elsewhere in the source tree.
+            return format!("{}::{resolved}", self.module);
         }
         // Keep the public alias but qualify it in the scope that defines it.
         let Some((name, prefix)) = parts.split_last() else {
             return String::new();
         };
-        if crate::utils::simple_name(resolved) == name {
+        if !resolved.starts_with("crate::") || crate::utils::simple_name(resolved) == name {
             return resolved.to_owned();
         }
         let module = self
             .resolver
-            .resolve_path_in(&self.module, prefix, &mut HashMap::new());
+            .resolve_path_in(&self.module, prefix, &mut HashMap::new())
+            .ok()
+            .flatten();
         format!("{}::{name}", module.as_deref().unwrap_or(&self.module))
     }
 
     pub(crate) fn resolve(&self, path: &syn::Path) -> Option<String> {
-        let parts: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let parts: Vec<_> = path.segments.iter().map(|s| rust_name(&s.ident)).collect();
         if path.leading_colon.is_some() {
             return Some(parts.join("::"));
         }
         self.resolver
             .resolve_path_in(&self.module, &parts, &mut HashMap::new())
+            // Keep the lexical path until the collector can report an ambiguity
+            // with the source locations, and only if the binding is reachable.
+            .unwrap_or_else(|_| Some(format!("{}::{}", self.module, parts.join("::"))))
+            .map(|origin| match origin.strip_prefix("::") {
+                Some(path) if crate::known_types::known_origin(path) => path.to_owned(),
+                _ => origin,
+            })
     }
 }

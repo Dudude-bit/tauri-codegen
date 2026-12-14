@@ -4,7 +4,7 @@ mod serde_attrs;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::path::Path;
-use syn::{Fields, Item, ItemEnum, ItemStruct, Meta};
+use syn::{ext::IdentExt, Fields, Item, ItemEnum, ItemStruct};
 
 use crate::models::{
     EnumRepresentation, EnumVariant, RustEnum, RustStruct, RustTypeAlias, StructField, VariantData,
@@ -14,11 +14,7 @@ use super::type_extractor::parse_in_scope;
 use crate::models::StructShape;
 use crate::resolver::{ModuleResolver, TypeScope};
 use expanded::collect_serializable_types;
-use serde_attrs::{
-    apply_rename_all, get_serde_rename, has_serde_default, has_serde_flatten, has_serde_skip,
-    has_serde_transparent, has_skip_serializing_if_none, has_ts_optional,
-    parse_serde_container_attrs,
-};
+use serde_attrs::{rename_field, rename_variant, Attrs};
 
 /// Parsed types from a Rust file.
 #[derive(Debug, Default, Clone)]
@@ -98,448 +94,438 @@ pub fn parse_types(
     ))
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModelInfo {
+    pub warnings: Vec<String>,
+    pub defaults: std::collections::BTreeMap<String, crate::models::RustType>,
+    pub tag: Option<(String, String)>,
+    pub rust_alias_target: Option<String>,
+    pub untagged: HashSet<usize>,
+    pub tuple_options: std::collections::HashMap<usize, Vec<bool>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Definition {
+    Struct(RustStruct),
+    Enum(RustEnum),
+    Alias(RustTypeAlias),
+}
+
+impl Definition {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Struct(s) => &s.name,
+            Self::Enum(e) => &e.name,
+            Self::Alias(a) => &a.name,
+        }
+    }
+
+    pub(crate) fn bind_references(
+        &mut self,
+        key: &str,
+        renamed: &std::collections::HashMap<String, String>,
+        info: &mut ModelInfo,
+    ) {
+        use crate::models::RustType;
+        let name = self.name().to_owned();
+        let generics = self.generics().to_owned();
+        let mut bind = |ty: &mut RustType| {
+            if let RustType::Custom { name: path, args } = ty {
+                if path == "Self" {
+                    *args = generics.iter().cloned().map(RustType::Generic).collect();
+                    path.clone_from(&name);
+                } else if let Some(export) = renamed.get(path) {
+                    path.clone_from(export);
+                } else if path == key {
+                    path.clone_from(&name);
+                }
+            }
+        };
+        for default in info.defaults.values_mut() {
+            default.rewrite(&mut bind);
+        }
+        match self {
+            Self::Struct(s) => s.fields.iter_mut().for_each(|f| f.ty.rewrite(&mut bind)),
+            Self::Enum(e) => {
+                for variant in &mut e.variants {
+                    match &mut variant.data {
+                        VariantData::Tuple(items) => {
+                            items.iter_mut().for_each(|ty| ty.rewrite(&mut bind))
+                        }
+                        VariantData::Struct(fields) => {
+                            fields.iter_mut().for_each(|f| f.ty.rewrite(&mut bind))
+                        }
+                        VariantData::Unit => {}
+                    }
+                }
+            }
+            Self::Alias(a) => a.target.rewrite(&mut bind),
+        }
+    }
+
+    pub(crate) fn rename(&mut self, name: String) {
+        match self {
+            Self::Struct(s) => s.name = name,
+            Self::Enum(e) => e.name = name,
+            Self::Alias(a) => a.name = name,
+        }
+    }
+
+    pub(crate) fn generics(&self) -> &[String] {
+        match self {
+            Self::Struct(s) => &s.generics,
+            Self::Enum(e) => &e.generics,
+            Self::Alias(a) => &a.generics,
+        }
+    }
+
+    pub(crate) fn source(&self) -> &Path {
+        match self {
+            Self::Struct(s) => &s.source_file,
+            Self::Enum(e) => &e.source_file,
+            Self::Alias(a) => &a.source_file,
+        }
+    }
+}
+
 pub(crate) fn types_in_scope(
     items: &[Item],
     source_file: &Path,
     options: ParseOptions,
     resolver: &ModuleResolver,
 ) -> ParsedTypes {
-    let ParseOptions {
-        expanded,
-        include_all,
-    } = options;
     let mut parsed = ParsedTypes::default();
+    visit_definitions(items, source_file, options, resolver, |_, def, info| {
+        for msg in info.warnings {
+            crate::diagnostics::warn(format!("{}: {msg}", def.name()));
+        }
+        match def {
+            Definition::Struct(s) => parsed.structs.push(s),
+            Definition::Enum(e) => parsed.enums.push(e),
+            Definition::Alias(a) => parsed.aliases.push(a),
+        }
+    });
+    parsed
+}
 
-    // For expanded code, first collect all types that have Serialize/Deserialize impls
-    let serializable_types = if expanded {
+pub(crate) fn visit_definitions(
+    items: &[Item],
+    source_file: &Path,
+    options: ParseOptions,
+    resolver: &ModuleResolver,
+    mut visit: impl FnMut(&str, Definition, ModelInfo),
+) {
+    let serializable = if options.expanded && !options.include_all {
         collect_serializable_types(items)
     } else {
         HashSet::new()
     };
-
     parse_items(
         items,
         source_file,
-        expanded,
-        include_all,
-        &serializable_types,
+        options,
+        &serializable,
         &resolver.type_scope(source_file),
-        &mut parsed,
+        &mut visit,
     );
-
-    parsed
 }
 
-/// Recursively parse items from a list
 fn parse_items(
     items: &[Item],
     source_file: &Path,
-    expanded: bool,
-    include_all: bool,
-    serializable_types: &HashSet<String>,
+    options: ParseOptions,
+    serializable: &HashSet<String>,
     scope: &TypeScope<'_>,
-    parsed: &mut ParsedTypes,
+    visit: &mut impl FnMut(&str, Definition, ModelInfo),
 ) {
+    let include = |ident: &syn::Ident, attrs: &[syn::Attribute]| {
+        options.include_all
+            || is_serializable(attrs)
+            || (options.expanded && serializable.contains(&ident.to_string()))
+    };
     for item in items {
-        match item {
-            Item::Struct(item_struct) => {
-                let name = item_struct.ident.to_string();
-                let should_include = if include_all {
-                    true
-                } else if expanded {
-                    // For expanded code: check impl Serialize/Deserialize OR serde attrs on fields
-                    serializable_types.contains(&name)
-                        || is_serializable(&item_struct.attrs)
-                        || has_serde_field_attrs(item_struct)
-                } else {
-                    is_serializable(&item_struct.attrs)
-                };
-
-                if should_include {
-                    if let Some(s) = parse_struct(item_struct, source_file, scope) {
-                        parsed.structs.push(s);
-                    }
-                }
+        let mut info = ModelInfo::default();
+        let def = match item {
+            Item::Struct(s)
+                if include(&s.ident, &s.attrs)
+                    || (options.expanded && has_serde_field_attrs(s)) =>
+            {
+                Definition::Struct(parse_struct(s, source_file, scope, &mut info))
             }
-            Item::Enum(item_enum) => {
-                let name = item_enum.ident.to_string();
-                let should_include = if include_all {
-                    true
-                } else if expanded {
-                    // For expanded code: check impl Serialize/Deserialize OR serde attrs on variants
-                    serializable_types.contains(&name)
-                        || is_serializable(&item_enum.attrs)
-                        || has_serde_variant_attrs(item_enum)
-                } else {
-                    is_serializable(&item_enum.attrs)
-                };
-
-                if should_include {
-                    if let Some(e) = parse_enum(item_enum, source_file, scope) {
-                        parsed.enums.push(e);
-                    }
-                }
+            Item::Enum(e)
+                if include(&e.ident, &e.attrs)
+                    || (options.expanded && has_serde_variant_attrs(e)) =>
+            {
+                Definition::Enum(parse_enum(e, source_file, scope, &mut info))
             }
-            Item::Type(item_type) => {
-                if let Some(alias) = parse_alias(item_type, source_file, scope) {
-                    parsed.aliases.push(alias);
-                }
-            }
-            Item::Mod(module) => {
-                // Also parse types inside modules (recursively)
-                if let Some((_, mod_items)) = &module.content {
+            Item::Type(t) => Definition::Alias(parse_alias(t, source_file, scope, &mut info)),
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
                     parse_items(
-                        mod_items,
+                        inner,
                         source_file,
-                        expanded,
-                        include_all,
-                        serializable_types,
-                        &scope.child(&module.ident),
-                        parsed,
+                        options,
+                        serializable,
+                        &scope.child(&m.ident),
+                        visit,
                     );
                 }
+                continue;
             }
-            _ => {}
+            _ => continue,
+        };
+        visit(&scope.module, def, info);
+    }
+}
+
+fn generics(
+    params: &syn::Generics,
+    scope: &TypeScope<'_>,
+    info: &mut ModelInfo,
+) -> (Vec<String>, HashSet<String>) {
+    let names: Vec<_> = params
+        .type_params()
+        .map(|p| crate::utils::rust_name(&p.ident))
+        .collect();
+    let lookup = names.iter().cloned().collect();
+    for param in params.type_params() {
+        if let Some(default) = &param.default {
+            info.defaults.insert(
+                crate::utils::rust_name(&param.ident),
+                parse_in_scope(default, &lookup, scope),
+            );
         }
     }
+    (names, lookup)
 }
 
 fn parse_alias(
-    item_type: &syn::ItemType,
-    source_file: &Path,
+    item: &syn::ItemType,
+    source: &Path,
     scope: &TypeScope<'_>,
-) -> Option<RustTypeAlias> {
-    let name = item_type.ident.to_string();
-    let generics: Vec<String> = item_type
-        .generics
-        .params
-        .iter()
-        .filter_map(|param| match param {
-            syn::GenericParam::Type(ty) => Some(ty.ident.to_string()),
-            _ => None,
-        })
-        .collect();
-
-    let generic_params: HashSet<String> = generics.iter().cloned().collect();
-    let target = parse_in_scope(&item_type.ty, &generic_params, scope);
-
-    Some(RustTypeAlias {
-        name,
+    info: &mut ModelInfo,
+) -> RustTypeAlias {
+    let (generics, params) = generics(&item.generics, scope, info);
+    // Preserve the declared Rust target for resolve_alias_target. The wire
+    // representation erases wrappers and merges collection implementations.
+    let mut target = item.ty.as_ref();
+    while let syn::Type::Reference(reference) = target {
+        target = &reference.elem;
+    }
+    if let syn::Type::Path(path) = target {
+        info.rust_alias_target = scope.resolve(&path.path);
+    }
+    RustTypeAlias {
+        name: crate::utils::rust_name(&item.ident),
         generics,
-        target,
-        source_file: source_file.to_path_buf(),
+        target: parse_in_scope(&item.ty, &params, scope),
+        source_file: source.to_owned(),
+    }
+}
+
+fn is_serializable(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("derive")
+            && attr
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                )
+                .is_ok_and(|paths| {
+                    paths.iter().any(|path| {
+                        path.segments.last().is_some_and(|seg| {
+                            seg.ident == "Serialize" || seg.ident == "Deserialize"
+                        })
+                    })
+                })
     })
 }
 
-/// Check if a type has Serialize or Deserialize derive attribute
-/// This indicates the type is meant for serialization and should be exported
-fn is_serializable(attrs: &[syn::Attribute]) -> bool {
-    for attr in attrs {
-        if let Meta::List(meta_list) = &attr.meta {
-            if meta_list.path.is_ident("derive") {
-                // Parse the derive macro arguments properly
-                if let Ok(nested) = meta_list.parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-                ) {
-                    for path in nested {
-                        if let Some(ident) = path.get_ident() {
-                            let name = ident.to_string();
-                            if name == "Serialize" || name == "Deserialize" {
-                                return true;
-                            }
-                        }
-                        // Also check for fully qualified paths like serde::Serialize
-                        if let Some(last) = path.segments.last() {
-                            let name = last.ident.to_string();
-                            if name == "Serialize" || name == "Deserialize" {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+fn has_serde(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| attr.path().is_ident("serde"))
 }
 
-/// Check if a struct has serde attributes on its fields (for expanded code)
-/// In cargo expand output, derive macros are already expanded, so we check for
-/// #[serde(...)] attributes on fields instead
 fn has_serde_field_attrs(item: &ItemStruct) -> bool {
-    if let Fields::Named(named) = &item.fields {
-        for field in &named.named {
-            for attr in &field.attrs {
-                if attr.path().is_ident("serde") {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    item.fields.iter().any(|field| has_serde(&field.attrs))
 }
 
-/// Check if an enum has serde attributes on variants or variant fields
 fn has_serde_variant_attrs(item: &ItemEnum) -> bool {
-    for variant in &item.variants {
-        // Check variant attrs
-        for attr in &variant.attrs {
-            if attr.path().is_ident("serde") {
-                return true;
-            }
-        }
-        // Check variant field attrs
-        match &variant.fields {
-            Fields::Named(named) => {
-                for field in &named.named {
-                    for attr in &field.attrs {
-                        if attr.path().is_ident("serde") {
-                            return true;
-                        }
-                    }
-                }
-            }
-            Fields::Unnamed(unnamed) => {
-                for field in &unnamed.unnamed {
-                    for attr in &field.attrs {
-                        if attr.path().is_ident("serde") {
-                            return true;
-                        }
-                    }
-                }
-            }
-            Fields::Unit => {}
-        }
-    }
-    false
+    item.variants.iter().any(|variant| {
+        has_serde(&variant.attrs) || variant.fields.iter().any(|field| has_serde(&field.attrs))
+    })
 }
 
-/// Parse a struct into our RustStruct representation
+fn parse_fields(
+    fields: &Fields,
+    rule: Option<&str>,
+    container: Option<&Attrs>,
+    params: &HashSet<String>,
+    scope: &TypeScope<'_>,
+    info: &mut ModelInfo,
+) -> Vec<StructField> {
+    let newtype = matches!(fields, Fields::Unnamed(t) if t.unnamed.len() == 1);
+    let default = container.is_some_and(|c| c.default);
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(|(index, field)| {
+            let mut attrs = Attrs::parse(&field.attrs);
+            attrs.resolve_adapter(scope);
+            // Serde always serializes the inner value of a newtype struct.
+            // A skipped field in a newtype *variant* turns it into a unit.
+            if attrs.skip && !(newtype && container.is_some()) {
+                return None;
+            }
+            let ty = parse_in_scope(&field.ty, params, scope);
+            if container.is_some_and(|c| c.transparent)
+                && matches!(&ty, crate::models::RustType::Primitive(name) if name == "PhantomData")
+            {
+                return None;
+            }
+            let Some(ident) = &field.ident else {
+                let name = index.to_string();
+                let (ty, use_optional) = if newtype {
+                    (attrs.wire_type(ty), false)
+                } else {
+                    attrs.field_type(ty, default, &name, &mut info.warnings)
+                };
+                return Some(StructField {
+                    name,
+                    ty,
+                    has_explicit_rename: false,
+                    use_optional,
+                    is_flatten: false,
+                });
+            };
+            let raw = ident.unraw().to_string();
+            let (ty, use_optional) = attrs.field_type(ty, default, &raw, &mut info.warnings);
+            let renamed = attrs.rename.or_else(|| rename_field(&raw, rule));
+            Some(StructField {
+                has_explicit_rename: renamed.is_some(),
+                name: renamed.unwrap_or(raw),
+                ty,
+                use_optional,
+                is_flatten: attrs.flatten,
+            })
+        })
+        .collect()
+}
+
 fn parse_struct(
     item: &ItemStruct,
-    source_file: &Path,
+    source: &Path,
     scope: &TypeScope<'_>,
-) -> Option<RustStruct> {
-    let name = item.ident.to_string();
-
-    // Parse container-level serde attributes (like rename_all)
-    let container_attrs = parse_serde_container_attrs(&item.attrs);
-
-    // Extract generic type parameters
-    let generics: Vec<String> = item
-        .generics
-        .params
-        .iter()
-        .filter_map(|param| {
-            if let syn::GenericParam::Type(type_param) = param {
-                Some(type_param.ident.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Create a set for efficient lookup when parsing field types
-    let generic_params: HashSet<String> = generics.iter().cloned().collect();
-
-    let transparent = has_serde_transparent(&item.attrs);
-
-    let (fields, mut shape): (Vec<StructField>, StructShape) = match &item.fields {
-        Fields::Named(named) => {
-            let fields: Vec<StructField> = named
-                .named
-                .iter()
-                .filter_map(|field| {
-                    // Skip fields with #[serde(skip)] or similar
-                    if has_serde_skip(&field.attrs) {
-                        return None;
-                    }
-
-                    let field_name = field.ident.as_ref()?.to_string();
-                    let field_type = parse_in_scope(&field.ty, &generic_params, scope);
-
-                    // Check for serde rename attribute
-                    let explicit_rename = get_serde_rename(&field.attrs);
-                    let final_name = explicit_rename
-                        .clone()
-                        .or_else(|| apply_rename_all(&field_name, &container_attrs.rename_all))
-                        .unwrap_or(field_name);
-                    let has_rename =
-                        explicit_rename.is_some() || container_attrs.rename_all.is_some();
-
-                    // #[ts(optional)] OR #[serde(default)] OR
-                    // #[serde(skip_serializing_if = "Option::is_none")] on
-                    // an Option<T> — each of these makes the field optional
-                    // in the JSON serde actually emits.
-                    let use_optional = has_ts_optional(&field.attrs, &field_type)
-                        || (matches!(field_type, crate::models::RustType::Option(_))
-                            && (has_serde_default(&field.attrs)
-                                || has_skip_serializing_if_none(&field.attrs)));
-
-                    // Check for #[serde(flatten)] attribute
-                    let is_flatten = has_serde_flatten(&field.attrs);
-
-                    Some(StructField {
-                        name: final_name,
-                        ty: field_type,
-                        has_explicit_rename: has_rename,
-                        use_optional,
-                        is_flatten,
-                    })
-                })
-                .collect();
-            (fields, StructShape::Named)
-        }
-        Fields::Unnamed(unnamed) => {
-            // Tuple struct — name the positions with their index so the
-            // generator can choose the shape. A single unnamed field is a
-            // newtype and serializes transparently; multi-field tuples
-            // serialize as JSON arrays.
-            let fields: Vec<StructField> = unnamed
-                .unnamed
-                .iter()
-                .enumerate()
-                .map(|(i, field)| StructField {
-                    name: format!("{}", i),
-                    ty: parse_in_scope(&field.ty, &generic_params, scope),
-                    has_explicit_rename: false,
-                    use_optional: false,
-                    is_flatten: false,
-                })
-                .collect();
-            let shape = if fields.len() == 1 {
-                StructShape::Newtype
-            } else {
-                StructShape::Tuple
-            };
-            (fields, shape)
-        }
-        Fields::Unit => (Vec::new(), StructShape::Unit),
-    };
-
-    // `#[serde(transparent)]` forces the single-field form, whether the
-    // original was named or tuple.
-    if transparent && fields.len() == 1 {
-        shape = StructShape::Newtype;
+    info: &mut ModelInfo,
+) -> RustStruct {
+    let (generics, params) = generics(&item.generics, scope, info);
+    let attrs = Attrs::parse(&item.attrs);
+    if let Some(tag) = &attrs.tag {
+        let value = attrs
+            .rename
+            .clone()
+            .unwrap_or_else(|| crate::utils::rust_name(&item.ident));
+        info.tag = Some((tag.clone(), value));
     }
-
-    Some(RustStruct {
-        name,
+    let fields = parse_fields(
+        &item.fields,
+        attrs.rename_all.as_deref(),
+        Some(&attrs),
+        &params,
+        scope,
+        info,
+    );
+    let shape = match &item.fields {
+        _ if attrs.transparent && fields.len() == 1 => StructShape::Newtype,
+        Fields::Named(_) => StructShape::Named,
+        Fields::Unnamed(f) if f.unnamed.len() == 1 && fields.len() == 1 => StructShape::Newtype,
+        Fields::Unnamed(_) => StructShape::Tuple,
+        Fields::Unit => StructShape::Unit,
+    };
+    RustStruct {
+        name: crate::utils::rust_name(&item.ident),
         generics,
         fields,
         shape,
-        source_file: source_file.to_path_buf(),
-    })
+        source_file: source.to_owned(),
+    }
 }
 
-/// Parse an enum into our RustEnum representation
-fn parse_enum(item: &ItemEnum, source_file: &Path, scope: &TypeScope<'_>) -> Option<RustEnum> {
-    let name = item.ident.to_string();
-
-    // Extract generic type parameters
-    let generics: Vec<String> = item
-        .generics
-        .params
-        .iter()
-        .filter_map(|param| {
-            if let syn::GenericParam::Type(type_param) = param {
-                Some(type_param.ident.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Create a set for efficient lookup when parsing field types
-    let generic_params: HashSet<String> = generics.iter().cloned().collect();
-
-    // Parse container-level serde attributes (like rename_all)
-    let container_attrs = parse_serde_container_attrs(&item.attrs);
-
-    let representation = if container_attrs.untagged {
-        EnumRepresentation::Untagged
-    } else if let Some(tag) = &container_attrs.tag {
-        if let Some(content) = &container_attrs.content {
-            EnumRepresentation::Adjacent {
-                tag: tag.clone(),
-                content: content.clone(),
-            }
-        } else {
-            EnumRepresentation::Internal { tag: tag.clone() }
-        }
-    } else {
-        EnumRepresentation::External
+fn parse_enum(
+    item: &ItemEnum,
+    source: &Path,
+    scope: &TypeScope<'_>,
+    info: &mut ModelInfo,
+) -> RustEnum {
+    let (generics, params) = generics(&item.generics, scope, info);
+    let attrs = Attrs::parse(&item.attrs);
+    let representation = match (attrs.untagged, attrs.tag, attrs.content) {
+        (true, _, _) => EnumRepresentation::Untagged,
+        (_, Some(tag), Some(content)) => EnumRepresentation::Adjacent { tag, content },
+        (_, Some(tag), None) => EnumRepresentation::Internal { tag },
+        _ => EnumRepresentation::External,
     };
-
+    let mut index = 0;
     let variants = item
         .variants
         .iter()
-        .map(|variant| {
-            let variant_name = variant.ident.to_string();
-
-            // Check for serde rename attribute on variant
-            let explicit_rename = get_serde_rename(&variant.attrs);
-            let final_name = explicit_rename
-                .clone()
-                .or_else(|| apply_rename_all(&variant_name, &container_attrs.rename_all))
-                .unwrap_or(variant_name.clone());
-            let has_explicit_rename =
-                explicit_rename.is_some() || container_attrs.rename_all.is_some();
-
+        .filter_map(|variant| {
+            let local = Attrs::parse(&variant.attrs);
+            if local.skip {
+                return None;
+            }
+            if local.untagged {
+                info.untagged.insert(index);
+            }
+            index += 1;
+            let raw = variant.ident.unraw().to_string();
+            let renamed = local
+                .rename
+                .or_else(|| rename_variant(&raw, attrs.rename_all.as_deref()));
+            let rule = local
+                .rename_all
+                .as_deref()
+                .or(attrs.rename_all_fields.as_deref());
             let data = match &variant.fields {
                 Fields::Unit => VariantData::Unit,
                 Fields::Unnamed(unnamed) => {
-                    let types = unnamed
-                        .unnamed
-                        .iter()
-                        .map(|f| parse_in_scope(&f.ty, &generic_params, scope))
-                        .collect();
-                    VariantData::Tuple(types)
+                    let fields = parse_fields(&variant.fields, None, None, &params, scope, info);
+                    let is_tuple = unnamed.unnamed.len() > 1;
+                    let conditional = is_tuple && fields.iter().any(|f| f.use_optional);
+                    if conditional {
+                        info.tuple_options
+                            .insert(index - 1, fields.iter().map(|f| f.use_optional).collect());
+                    }
+                    let types: Vec<_> = fields.into_iter().map(|f| f.ty).collect();
+                    if unnamed.unnamed.len() == 1 && types.is_empty() {
+                        VariantData::Unit
+                    } else if is_tuple && !conditional && types.len() == 1 {
+                        VariantData::Tuple(vec![crate::models::RustType::Tuple(types)])
+                    } else {
+                        VariantData::Tuple(types)
+                    }
                 }
-                Fields::Named(named) => {
-                    let fields = named
-                        .named
-                        .iter()
-                        .filter_map(|field| {
-                            // Skip fields with #[serde(skip)] or similar
-                            if has_serde_skip(&field.attrs) {
-                                return None;
-                            }
-
-                            let field_name = field.ident.as_ref()?.to_string();
-                            let field_type = parse_in_scope(&field.ty, &generic_params, scope);
-                            let explicit_rename = get_serde_rename(&field.attrs);
-                            let final_name = explicit_rename.clone().unwrap_or(field_name);
-                            let use_optional = has_ts_optional(&field.attrs, &field_type);
-                            let is_flatten = has_serde_flatten(&field.attrs);
-                            Some(StructField {
-                                name: final_name,
-                                ty: field_type,
-                                has_explicit_rename: explicit_rename.is_some(),
-                                use_optional,
-                                is_flatten,
-                            })
-                        })
-                        .collect();
-                    VariantData::Struct(fields)
-                }
+                Fields::Named(_) => VariantData::Struct(parse_fields(
+                    &variant.fields,
+                    rule,
+                    None,
+                    &params,
+                    scope,
+                    info,
+                )),
             };
-
-            EnumVariant {
-                name: final_name,
+            Some(EnumVariant {
+                has_explicit_rename: renamed.is_some(),
+                name: renamed.unwrap_or(raw),
                 data,
-                has_explicit_rename,
-            }
+            })
         })
         .collect();
-
-    Some(RustEnum {
-        name,
+    RustEnum {
+        name: crate::utils::rust_name(&item.ident),
         generics,
         variants,
-        source_file: source_file.to_path_buf(),
+        source_file: source.to_owned(),
         representation,
-    })
+    }
 }
 
 #[cfg(test)]

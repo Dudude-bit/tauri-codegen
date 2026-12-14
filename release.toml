@@ -1,11 +1,6 @@
 # cargo-release configuration.
 #
-# See docs/RELEASING.md for the full workflow. Short version:
-#
-#   cargo install cargo-release        # once per machine
-#   cargo release -p tauri-ts-generator <version> --execute   # main bump
-#   git push --follow-tags
-#
+# See docs/RELEASING.md for versioning, merge checks and tagging.
 # CI picks up the pushed `vX.Y.Z` tag and handles the actual crates.io
 # upload (see .github/workflows/release.yml). These settings keep
 # cargo-release doing only the local-side bookkeeping — edit the version
@@ -30,7 +25,7 @@ sign-tag = false
 sign-commit = false
 
 # Each crate in the workspace owns its own version stream (main is on
-# 1.x, derive is still on 0.x). Prevent cargo-release from trying to
+# 2.x, derive is still on 0.x). Prevent cargo-release from trying to
 # line them up.
 shared-version = false
 

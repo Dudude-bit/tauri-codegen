@@ -15,101 +15,55 @@ pub struct ExpandResult {
     pub warnings: Vec<String>,
 }
 
-/// Check if cargo-expand is installed
-pub(crate) fn is_cargo_expand_available() -> bool {
-    Command::new("cargo")
-        .args(["expand", "--version"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-/// Run cargo expand on a crate and return the expanded code
-pub(crate) fn run_cargo_expand(manifest_path: &Path) -> Result<ExpandResult> {
-    let mut warnings = Vec::new();
-
-    // Check if cargo-expand is available
-    if !is_cargo_expand_available() {
-        warnings.push(
-            "Warning: cargo-expand is not installed. Install it with: cargo install cargo-expand"
-                .to_string(),
-        );
-        return Ok(ExpandResult {
-            code: String::new(),
-            warnings,
-        });
-    }
-
-    warnings.push(format!(
-        "Warning: Using cargo expand on {}. This may take a while...",
-        manifest_path.display()
-    ));
-
-    // Build the cargo expand command
-    let mut cmd = Command::new("cargo");
-    cmd.args(["expand", "--lib"]);
-
-    // Add manifest path if specified
-    if manifest_path.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")) {
-        cmd.arg("--manifest-path").arg(manifest_path);
+/// An explicitly requested expansion must succeed before replacing bindings.
+pub(crate) fn run_cargo_expand(manifest: &Path) -> Result<ExpandResult> {
+    let manifest = if manifest.is_dir() {
+        manifest.join("Cargo.toml")
     } else {
-        // Assume it's a directory, look for Cargo.toml
-        let cargo_toml = manifest_path.join("Cargo.toml");
-        if cargo_toml.exists() {
-            cmd.arg("--manifest-path").arg(&cargo_toml);
-        } else {
-            warnings.push(format!(
-                "Warning: Cargo.toml not found at {}",
-                cargo_toml.display()
-            ));
-            return Ok(ExpandResult {
-                code: String::new(),
-                warnings,
-            });
-        }
-    }
-
-    // Run cargo expand
-    let output = cmd
+        manifest.into()
+    };
+    anyhow::ensure!(
+        manifest.is_file(),
+        "Cargo.toml not found at {}",
+        manifest.display()
+    );
+    // Formatted expansion drops hidden Tauri macros containing invoke names and keys.
+    let output = Command::new("cargo")
+        .args(["expand", "--lib", "--ugly", "--manifest-path"])
+        .arg(&manifest)
         .output()
-        .with_context(|| "Failed to execute cargo expand")?;
-
+        .with_context(|| format!("Failed to run cargo expand on {}", manifest.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        warnings.push(format!(
-            "Warning: cargo expand failed with status {}: {}",
-            output.status, stderr
-        ));
-        return Ok(ExpandResult {
-            code: String::new(),
-            warnings,
-        });
+        let hint = if stderr.contains("no such command") {
+            " Install it with `cargo install cargo-expand`."
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "cargo expand failed for {} ({}).{hint}\n{}",
+            manifest.display(),
+            output.status,
+            stderr.trim_end()
+        );
     }
-
-    let code = String::from_utf8_lossy(&output.stdout).to_string();
-
-    // Add success message
-    let line_count = code.lines().count();
-    warnings.push(format!(
-        "Info: cargo expand completed successfully ({} lines of expanded code)",
-        line_count
-    ));
-
-    Ok(ExpandResult { code, warnings })
+    let code = String::from_utf8(output.stdout).context("cargo expand returned invalid UTF-8")?;
+    anyhow::ensure!(
+        !code.trim().is_empty(),
+        "cargo expand produced no output for {}",
+        manifest.display()
+    );
+    Ok(ExpandResult {
+        code,
+        warnings: Vec::new(),
+    })
 }
 
-/// Find Cargo.toml by walking up from source directory
 pub(crate) fn find_cargo_manifest(source_dir: &Path) -> Option<PathBuf> {
-    let mut current = source_dir;
-
-    loop {
-        let cargo_toml = current.join("Cargo.toml");
-        if cargo_toml.exists() {
-            return Some(cargo_toml);
-        }
-
-        current = current.parent()?;
-    }
+    source_dir
+        .ancestors()
+        .map(|dir| dir.join("Cargo.toml"))
+        .find(|p| p.is_file())
 }
 
 #[cfg(test)]
@@ -138,8 +92,14 @@ mod tests {
     }
 
     #[test]
-    fn test_is_cargo_expand_available() {
-        // This test just checks that the function doesn't panic
-        let _available = is_cargo_expand_available();
+    fn unavailable_expansion_reports_the_manifest_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        std::fs::write(&manifest, "[package").unwrap();
+        let error = run_cargo_expand(dir.path())
+            .err()
+            .expect("invalid manifest");
+        assert!(error.to_string().contains("cargo expand"), "{error}");
+        assert!(error.to_string().contains("Cargo.toml"), "{error}");
     }
 }

@@ -59,6 +59,40 @@ pub(crate) const JIFF_STRING_TYPES: &[&str] = &[
 /// Types that serialize to numbers
 pub const EXTERNAL_NUMBER_TYPES: &[&str] = &["Duration"];
 
+// Retain both arms of a Result in serialized values. Only command returns
+// unwrap the success arm at the IPC boundary.
+pub(crate) const SERIALIZED_RESULT: &str = "::core::result::Result";
+
+pub(crate) fn injected(path: &str) -> bool {
+    path == "tauri::ipc::Request"
+        || ((!path.contains("::") || path.starts_with("tauri::"))
+            && is_tauri_special_type(crate::utils::simple_name(path)))
+}
+
+/// Qualified types are recognized by their origin. Name-only compatibility
+/// rules are reserved for unqualified paths in standalone source fragments.
+pub(crate) fn known_origin(path: &str) -> bool {
+    let Some((origin, _)) = path.split_once("::") else {
+        return true;
+    };
+    match origin {
+        "std" | "core" | "alloc" => true,
+        "tauri" => {
+            injected(path) || matches!(path, "tauri::ipc::Channel" | "tauri::Result" | "tauri::Url")
+        }
+        "jiff" => JIFF_STRING_TYPES.contains(&path),
+        "anyhow" => path == "anyhow::Result",
+        "chrono" | "time" | "uuid" | "url" | "rust_decimal" | "bigdecimal" => {
+            let name = crate::utils::simple_name(path);
+            EXTERNAL_STRING_TYPES.contains(&name) || is_external_number_type(name)
+        }
+        _ => matches!(
+            path,
+            "serde_json::Value" | "serde_json::value::Value" | "bytes::Bytes"
+        ),
+    }
+}
+
 /// serde_json::Value - any JSON value
 pub const JSON_VALUE_TYPE: &str = "Value";
 
@@ -100,6 +134,12 @@ pub fn primitive_to_typescript(name: &str) -> Option<&'static str> {
     }
     if name == BOOL_TYPE {
         return Some("boolean");
+    }
+    if name == "PhantomData" {
+        return Some("null");
+    }
+    if name == "std::time::Duration" {
+        return Some("{ secs: number; nanos: number }");
     }
     if is_external_string_type(name) {
         return Some("string");

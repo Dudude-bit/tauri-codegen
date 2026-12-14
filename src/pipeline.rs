@@ -5,8 +5,9 @@
 pub mod collect;
 
 use anyhow::{Context, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cargo_expand::{find_cargo_manifest, run_cargo_expand};
 use crate::config::Config;
@@ -17,11 +18,8 @@ use crate::generator::{
     GeneratorContext,
 };
 use crate::known_types;
-use crate::models::{RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand};
-use crate::parser::{
-    command_parser::commands_in_scope, parse_expanded_commands, parse_types, ParseOptions,
-    ParsedTypes,
-};
+use crate::models::{RustType, TauriCommand};
+use crate::parser::command_parser::{commands_in_scope, retain_bindings};
 use crate::resolver::ModuleResolver;
 use crate::scanner::Scanner;
 
@@ -39,12 +37,24 @@ impl Pipeline {
         }
     }
 
-    /// Run the full generation pipeline
+    /// Generate bindings and protect the configuration file alongside the Rust inputs.
+    pub fn run_from_file(&self, path: &Path) -> Result<()> {
+        let config = Config::load(path)?;
+        if self.diag.verbose() {
+            self.diag
+                .info(format!("Loaded configuration from: {}", path.display()));
+        }
+        self.generate(&config, Some(path))
+    }
+
+    /// Run the full generation pipeline with an in-memory configuration.
     pub fn run(&self, config: &Config) -> Result<()> {
-        // Install the ambient Diagnostics sink for any helper that can't
-        // easily take a `&Diagnostics` parameter (the serde-attr walkers,
-        // the type-mapper's Unknown fallbacks, etc.).
-        crate::diagnostics::install(self.diag);
+        config.validate()?;
+        self.generate(config, None)
+    }
+
+    fn generate(&self, config: &Config, source_config: Option<&Path>) -> Result<()> {
+        let _diagnostics = crate::diagnostics::enter(self.diag);
 
         self.diag.debug(format!(
             "Scanning directory: {}",
@@ -59,13 +69,21 @@ impl Pipeline {
 
         // Step 1.5: Optionally run cargo expand for macro-generated types
         let expanded_code = if config.input.use_cargo_expand {
-            self.run_cargo_expand(config)?
+            let manifest = config
+                .input
+                .cargo_manifest
+                .clone()
+                .or_else(|| find_cargo_manifest(&config.input.source_dir))
+                .context("Cannot run cargo expand without Cargo.toml. Set input.cargo_manifest.")?;
+            self.diag
+                .info(format!("Running cargo expand on {}", manifest.display()));
+            Some(run_cargo_expand(&manifest)?.code)
         } else {
             None
         };
 
         // Step 2: Parse all files and build resolver
-        let (mut commands, resolver, expanded_types) =
+        let (mut commands, resolver) =
             self.parse_files(&rust_files, config, expanded_code.as_deref())?;
 
         // Step 2.5: Filter out Tauri special types (State, Window, etc.) including aliases
@@ -78,17 +96,15 @@ impl Pipeline {
         self.check_duplicate_command_names(&commands)?;
 
         // Step 3: Collect and resolve types used in commands
-        let type_collection = collect::collect_reachable_types(
-            &commands,
-            &resolver,
-            expanded_types.as_ref(),
-            &self.diag,
-        );
+        let collect::Collected {
+            models: type_collection,
+            info,
+        } = collect::collect_models(&commands, &resolver, None, &self.diag);
 
         // Step 4: Check for conflicts
         if !type_collection.conflicts.is_empty() {
             self.diag.error("Type name conflicts detected:");
-            for (type_name, files) in &type_collection.conflicts {
+            for (type_name, files) in type_collection.conflicts.iter().collect::<BTreeMap<_, _>>() {
                 self.diag.error(format!(
                     "  Type '{}' is used from multiple sources:",
                     type_name
@@ -109,7 +125,11 @@ impl Pipeline {
                 "{} type(s) could not be resolved and will not be generated:",
                 type_collection.unresolved.len()
             ));
-            for (type_name, used_in) in &type_collection.unresolved {
+            for (type_name, used_in) in type_collection
+                .unresolved
+                .iter()
+                .collect::<BTreeMap<_, _>>()
+            {
                 self.diag.warn(format!(
                     "  - '{}' (used in {})",
                     type_name,
@@ -139,13 +159,9 @@ impl Pipeline {
         ));
 
         // Step 6: Generate TypeScript files
-        self.generate_output(
-            config,
-            &commands,
-            &type_collection.structs,
-            &type_collection.enums,
-            &type_collection.aliases,
-        )?;
+        let mut inputs = rust_files;
+        inputs.extend(source_config.map(Path::to_owned));
+        self.generate_output(config, &commands, &type_collection, &inputs, info)?;
 
         self.diag.info("Done!");
 
@@ -161,192 +177,73 @@ impl Pipeline {
         scanner.scan()
     }
 
-    /// Step 1.5: Run cargo expand if enabled
-    fn run_cargo_expand(&self, config: &Config) -> Result<Option<String>> {
-        self.diag
-            .warn("cargo expand is enabled. This will compile the project and may take a while.");
-        self.diag.warn(
-            "This is used to extract macro-generated types (e.g., from progenitor, serde, etc.)",
-        );
-
-        // Find cargo manifest
-        let manifest_path = config
-            .input
-            .cargo_manifest
-            .clone()
-            .or_else(|| find_cargo_manifest(&config.input.source_dir));
-
-        let manifest_path = match manifest_path {
-            Some(p) => p,
-            None => {
-                self.diag
-                    .warn("Could not find Cargo.toml for cargo expand. Skipping macro expansion.");
-                return Ok(None);
-            }
-        };
-
-        self.diag
-            .debug(format!("Using Cargo.toml at: {}", manifest_path.display()));
-
-        // Run cargo expand
-        let result = run_cargo_expand(&manifest_path)?;
-
-        // Print all warnings (from cargo-expand itself — already formatted)
-        for warning in &result.warnings {
-            eprintln!("{}", warning);
-        }
-
-        if result.code.is_empty() {
-            self.diag
-                .warn("cargo expand produced no output. Continuing with regular parsing.");
-            Ok(None)
-        } else {
-            Ok(Some(result.code))
-        }
-    }
-
     /// Step 2: Parse all files and build module resolver
     fn parse_files(
         &self,
         rust_files: &[PathBuf],
         config: &Config,
         expanded_code: Option<&str>,
-    ) -> Result<(Vec<TauriCommand>, ModuleResolver, Option<ParsedTypes>)> {
+    ) -> Result<(Vec<TauriCommand>, ModuleResolver)> {
         let mut resolver = ModuleResolver::new();
-        let base_path = config.input.source_dir.clone();
-        let mut commands: Vec<TauriCommand> = Vec::new();
-
-        // Store expanded types temporarily - we'll register them AFTER parsing source files
-        let mut expanded_types: Option<ParsedTypes> = None;
-
-        // If we have expanded code, parse types from it (but don't register yet)
-        if let Some(code) = expanded_code {
-            let expanded_path = PathBuf::from("<cargo-expand>");
-
-            match parse_types(code, &expanded_path, ParseOptions::EXPANDED_ALL) {
-                Ok(parsed) => {
-                    self.diag.debug(format!(
-                        "Found {} structs, {} enums, {} aliases from cargo expand",
-                        parsed.structs.len(),
-                        parsed.enums.len(),
-                        parsed.aliases.len()
-                    ));
-
-                    expanded_types = Some(parsed);
-                }
-                Err(e) => {
-                    self.diag.warn(format!(
-                        "Failed to parse types from cargo expand output: {}",
-                        e
-                    ));
-                }
-            }
-        }
-
-        // Resolve imports only after every module has been indexed, regardless of scan order.
-        let mut files: Vec<_> = rust_files.iter().enumerate().collect();
-        files.sort_by_key(
-            |(_, file)| match file.file_name().and_then(|n| n.to_str()) {
-                Some("lib.rs") => 0,
-                Some("main.rs") => 1,
-                _ => 2,
-            },
-        );
         let mut sources = Vec::new();
-        for (order, file_path) in files {
-            let content = fs::read_to_string(file_path)
-                .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
+        let mut files: Vec<_> = rust_files.iter().collect();
+        files.sort_by_key(|file| {
+            (
+                match file.file_name().and_then(|n| n.to_str()) {
+                    Some("lib.rs") => 0,
+                    Some("main.rs") => 1,
+                    _ => 2,
+                },
+                *file,
+            )
+        });
 
-            // Build resolver scope for this file
-            if let Err(e) = resolver.parse_file(file_path, &content, &base_path) {
-                self.diag.warn(format!(
-                    "Failed to parse commands in {}: {}",
-                    file_path.display(),
-                    e
-                ));
-                continue;
+        for path in files {
+            let source = fs::read_to_string(path)
+                .with_context(|| format!("Failed to read file: {}", path.display()))?;
+            let mut syntax = syn::parse_file(&source)
+                .with_context(|| format!("Failed to parse Rust source: {}", path.display()))?;
+            let base = if expanded_code.is_some() && rust_files.len() == 1 {
+                path.as_path()
+            } else {
+                &config.input.source_dir
+            };
+            resolver.index_file(path, &syntax.items, base);
+            retain_bindings(&mut syntax.items);
+            if !syntax.items.is_empty() {
+                sources.push((path, syntax.items));
             }
-            sources.push((order, file_path, content));
-        }
-        sources.sort_by_key(|(order, _, _)| *order);
-        for (_, file_path, content) in sources {
-            let syntax = syn::parse_file(&content)?;
-            let file_commands = commands_in_scope(&syntax.items, file_path, &resolver);
-            if !file_commands.is_empty() {
-                self.diag.debug(format!(
-                    "Found {} commands in {}",
-                    file_commands.len(),
-                    file_path.display()
-                ));
-            }
-            commands.extend(file_commands);
         }
 
-        // Pick up macro-generated #[tauri::command] functions from
-        // cargo-expand output. Without this step, a `macro_rules!`
-        // that stamps out e.g. 16 typed Tauri commands shows up in
-        // raw source as a single macro invocation — `parse_commands`
-        // sees nothing to extract. cargo expand has already replaced
-        // every macro call site with the actual function items.
-        //
-        // We must use `parse_expanded_commands` (not `parse_commands`)
-        // because the `#[tauri::command]` proc-macro is consumed
-        // *during* expansion: the attribute disappears from the
-        // function and the macro emits a sibling `__cmd__name` mod
-        // plus a `pub use __cmd__name;` re-export. Post-expansion the
-        // re-export is the only reliable marker that says
-        // "this fn is a Tauri command."
-        //
-        // Dedupe by command name (uniqueness is enforced later by
-        // `check_duplicate_command_names`) so commands already seen
-        // in real source files keep their original path — only
-        // previously-invisible macro-generated ones get the synthetic
-        // `<cargo-expand>` source path.
-        if let Some(code) = expanded_code {
-            let expanded_path = PathBuf::from("<cargo-expand>");
-            match parse_expanded_commands(code, &expanded_path) {
-                Ok(expanded_commands) => {
-                    let known: std::collections::HashSet<String> =
-                        commands.iter().map(|c| c.name.clone()).collect();
-                    let new_commands: Vec<_> = expanded_commands
-                        .into_iter()
-                        .filter(|c| !known.contains(&c.name))
-                        .collect();
-                    if !new_commands.is_empty() {
-                        self.diag.debug(format!(
-                            "Found {} additional commands from cargo expand (macro-generated)",
-                            new_commands.len()
-                        ));
-                        commands.extend(new_commands);
-                    }
+        let expanded = expanded_code
+            .map(syn::parse_file)
+            .transpose()
+            .context("Failed to parse cargo expand output")?;
+        if let Some(syntax) = &expanded {
+            resolver.merge_expanded_scopes(&syntax.items);
+        }
+
+        let mut commands = Vec::new();
+        let mut source_names = HashSet::new();
+        for (path, items) in sources {
+            resolver.index_definitions(path, &items);
+            for (key, command) in commands_in_scope(&items, path, &resolver, false) {
+                if expanded.is_some() {
+                    source_names.insert(key);
                 }
-                Err(e) => {
-                    self.diag.warn(format!(
-                        "Failed to parse commands from cargo expand output: {}",
-                        e
-                    ));
+                commands.push(command);
+            }
+        }
+        if let Some(syntax) = expanded {
+            let path = std::path::Path::new("<cargo-expand>");
+            resolver.index_definitions(path, &syntax.items);
+            for (key, command) in commands_in_scope(&syntax.items, path, &resolver, true) {
+                if !source_names.contains(&key) {
+                    commands.push(command);
                 }
             }
         }
-
-        // Now register cargo-expand types, but ONLY if they don't already exist in source files.
-        // This prevents the "ambiguous type" bug while still allowing macro-generated types
-        // (that don't exist in source) to be resolved.
-        if let Some(parsed) = &expanded_types {
-            let expanded_path = PathBuf::from("<cargo-expand>");
-
-            for s in &parsed.structs {
-                resolver.register_expanded_type_if_missing(&s.name, &expanded_path);
-            }
-            for e in &parsed.enums {
-                resolver.register_expanded_type_if_missing(&e.name, &expanded_path);
-            }
-            for alias in &parsed.aliases {
-                resolver.register_expanded_type_if_missing(&alias.name, &expanded_path);
-            }
-        }
-
-        Ok((commands, resolver, expanded_types))
+        Ok((commands, resolver))
     }
 
     /// Step 6: Generate TypeScript output files
@@ -354,31 +251,30 @@ impl Pipeline {
         &self,
         config: &Config,
         commands: &[TauriCommand],
-        filtered_structs: &[RustStruct],
-        filtered_enums: &[RustEnum],
-        aliases: &[RustTypeAlias],
+        models: &TypeCollectionResult,
+        sources: &[PathBuf],
+        info: HashMap<String, crate::parser::type_parser::ModelInfo>,
     ) -> Result<()> {
-        // Ensure output directories exist before writing files
-        config.ensure_output_directories()?;
-
-        // Create generator context
-        let mut ctx = GeneratorContext::new(config.naming.clone());
-
-        for s in filtered_structs {
-            ctx.register_type(&s.name);
-        }
-        for e in filtered_enums {
-            ctx.register_enum(&e.name);
-        }
-        for alias in aliases {
-            ctx.register_type(&alias.name);
-        }
-
+        let TypeCollectionResult {
+            structs,
+            enums,
+            aliases,
+            ..
+        } = models;
+        let ctx = GeneratorContext::for_pipeline(
+            config.naming.clone(),
+            commands,
+            structs,
+            enums,
+            aliases,
+            info,
+            models.unresolved.keys().cloned(),
+        )?;
         let channel_aliases = collect_channel_type_aliases(commands, &ctx);
+        ctx.validate_channel_aliases(&channel_aliases)?;
 
         // Generate types.ts — append channel type aliases at the end
-        let mut types_content =
-            generate_types_file(filtered_structs, filtered_enums, aliases, &ctx);
+        let mut types_content = generate_types_file(structs, enums, aliases, &ctx);
         for (alias_name, inner_ts) in &channel_aliases {
             types_content.push_str(&format!("export type {} = {};\n", alias_name, inner_ts));
         }
@@ -386,36 +282,20 @@ impl Pipeline {
             types_content.push('\n');
         }
 
-        fs::write(&config.output.types_file, &types_content).with_context(|| {
-            format!(
-                "Failed to write types file: {}",
-                config.output.types_file.display()
-            )
-        })?;
-
-        self.diag
-            .info(format!("Generated: {}", config.output.types_file.display()));
-
-        // Generate commands.ts
-        let commands_content = generate_commands_file(
-            commands,
-            &config.output.types_file,
-            &config.output.commands_file,
-            &ctx,
-        );
-
-        fs::write(&config.output.commands_file, &commands_content).with_context(|| {
-            format!(
-                "Failed to write commands file: {}",
-                config.output.commands_file.display()
-            )
-        })?;
-
-        self.diag.info(format!(
-            "Generated: {}",
-            config.output.commands_file.display()
-        ));
-
+        config.ensure_output_directories()?;
+        let (types_path, commands_path) = crate::output::destinations(&config.output, sources)?;
+        let commands_content = generate_commands_file(commands, &types_path, &commands_path, &ctx);
+        let changed = crate::output::write_pair(
+            (&types_path, &types_content),
+            (&commands_path, &commands_content),
+        )?;
+        for (path, changed) in [&config.output.types_file, &config.output.commands_file]
+            .into_iter()
+            .zip(changed)
+        {
+            let action = if changed { "Generated" } else { "Unchanged" };
+            self.diag.info(format!("{action}: {}", path.display()));
+        }
         Ok(())
     }
 
@@ -426,9 +306,7 @@ impl Pipeline {
         &self,
         commands: &[crate::models::TauriCommand],
     ) -> Result<()> {
-        use std::collections::HashMap;
-
-        let mut by_name: HashMap<&str, Vec<&std::path::Path>> = HashMap::new();
+        let mut by_name: BTreeMap<&str, Vec<&std::path::Path>> = BTreeMap::new();
         for cmd in commands {
             by_name
                 .entry(cmd.name.as_str())
@@ -460,39 +338,32 @@ impl Pipeline {
         );
     }
 
-    /// Step 2.5: Filter out Tauri special types from command arguments
-    /// This handles both direct uses (State<T>) and type aliases (type MyState = State<T>)
-    fn filter_tauri_special_args(
-        &self,
-        commands: &mut [crate::models::TauriCommand],
-        resolver: &ModuleResolver,
-    ) {
-        for cmd in commands.iter_mut() {
+    /// Only the outer command Result is unwrapped by Tauri. Framework
+    /// arguments such as State and Request come from the invocation itself.
+    fn filter_tauri_special_args(&self, commands: &mut [TauriCommand], resolver: &ModuleResolver) {
+        for cmd in commands {
+            if let Some(result) = cmd
+                .return_type
+                .as_ref()
+                .and_then(|ty| resolver.expand_alias(ty, &cmd.source_file))
+                .and_then(|ty| ty.as_command_result())
+            {
+                cmd.return_type = Some(result);
+            }
             cmd.args.retain(|arg| {
-                // Get the base type name from the RustType
-                let type_name = match &arg.ty {
-                    RustType::Custom { name, .. } => crate::utils::simple_name(name).to_string(),
-                    RustType::Unknown(name) => crate::utils::simple_name(name).to_string(),
-                    _ => return true, // Keep primitives, Vec, Option, etc.
-                };
-
-                // Check if it's directly a Tauri special type
-                if known_types::is_tauri_special_type(&type_name) {
-                    return false;
-                }
-
-                // Check if it's an alias to a Tauri special type
-                if let Some(target) = resolver.resolve_alias_target(&type_name, &cmd.source_file) {
-                    if known_types::is_tauri_special_type(&target) {
-                        return false;
+                let resolved = resolver.expand_alias(&arg.ty, &cmd.source_file);
+                match resolved.as_ref().unwrap_or(&arg.ty) {
+                    RustType::Custom { name, .. } | RustType::Unknown(name) => {
+                        !known_types::injected(name)
                     }
+                    _ => true,
                 }
-
-                true
             });
         }
     }
 }
 
+#[cfg(test)]
+mod expansion_tests;
 #[cfg(test)]
 mod tests;

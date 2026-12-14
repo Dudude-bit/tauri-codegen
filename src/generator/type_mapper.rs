@@ -27,7 +27,11 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
                 current = deeper;
             }
             let inner_ts = rust_to_typescript(current, ctx);
-            format!("{} | null", inner_ts)
+            if matches!(inner_ts.as_str(), "null" | "unknown") {
+                inner_ts
+            } else {
+                format!("{inner_ts} | null")
+            }
         }
 
         RustType::Result(ok) => {
@@ -38,32 +42,12 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
 
         RustType::Channel(inner) => {
             let inner_ts = rust_to_typescript(inner, ctx);
-            format!("Channel<{}>", inner_ts)
+            format!("{}<{inner_ts}>", ctx.channel_type)
         }
 
         RustType::HashMap { key, value } => {
-            let key_ts = rust_to_typescript(key, ctx);
             let value_ts = rust_to_typescript(value, ctx);
-
-            // Check if strict key usage is safe for TypeScript Record
-            let use_param_key = match &**key {
-                // bool keys become strings in JSON ("true"/"false") but are invalid in TS Record<bool, ...>
-                RustType::Primitive(p) if p == "bool" => false,
-                // numbers/strings are fine
-                RustType::Primitive(_) => true,
-                // Custom types (enums, newtypes) are assumed to be valid string/number keys
-                RustType::Custom { .. } => true,
-                // Generic Params are assumed to be valid
-                RustType::Generic(_) => true,
-                // Complex types (Vec, Option, etc) cannot be keys in TS Record
-                _ => false,
-            };
-
-            if use_param_key {
-                format!("Record<{}, {}>", key_ts, value_ts)
-            } else {
-                format!("Record<string, {}>", value_ts)
-            }
+            dictionary(Some(key), &value_ts, ctx.references_alias(value), ctx)
         }
 
         RustType::Tuple(types) => {
@@ -75,7 +59,17 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
             }
         }
 
+        RustType::Custom { name, args }
+            if name == known_types::SERIALIZED_RESULT && args.len() == 2 =>
+        {
+            let ok = rust_to_typescript(&args[0], ctx);
+            let err = rust_to_typescript(&args[1], ctx);
+            format!("{{ Ok: {ok} }} | {{ Err: {err} }}")
+        }
         RustType::Custom { name, args } => {
+            if ctx.strict && !ctx.resolved(name) {
+                return "unknown".into();
+            }
             let base = render_custom_name(name, ctx);
             if args.is_empty() {
                 base
@@ -86,17 +80,53 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
             }
         }
 
-        RustType::Generic(name) => {
-            // Generic type parameters are passed through as-is (T, U, etc.)
-            name.clone()
-        }
+        RustType::Generic(name) => ctx.generic_name(name),
 
+        RustType::Unit if ctx.strict => "null".to_string(),
         RustType::Unit => "void".to_string(),
 
         RustType::Unknown(desc) => {
             crate::diagnostics::warn(format!("Unknown type '{}', using 'unknown'", desc));
             "unknown".to_string()
         }
+    }
+}
+
+// TypeScript rejects recursive aliases through Record and Partial. An
+// inline index signature or mapped type keeps recursion behind an object.
+pub(super) fn dictionary(
+    key: Option<&RustType>,
+    value: &str,
+    inline: bool,
+    ctx: &GeneratorContext,
+) -> String {
+    let key_ts = key
+        .map(|k| rust_to_typescript(k, ctx))
+        .unwrap_or_else(|| "string".into());
+    let sparse =
+        key_ts != "unknown" && matches!(key, Some(RustType::Generic(_) | RustType::Custom { .. }));
+    let key_ts = if sparse {
+        format!("{}<{key_ts}, string | number>", ctx.builtin("Extract"))
+    } else if key_ts == "number" {
+        key_ts
+    } else {
+        "string".into()
+    };
+    match (inline, sparse) {
+        (true, true) => {
+            let mut param = "K".to_owned();
+            while ctx.exports.contains(&param) || ctx.generic_names.values().any(|p| *p == param) {
+                param.insert(0, '_');
+            }
+            format!("{{ [{param} in {key_ts}]?: {value} }}")
+        }
+        (true, false) => format!("{{ [key: {key_ts}]: {value} }}"),
+        (false, true) => format!(
+            "{}<{}<{key_ts}, {value}>>",
+            ctx.builtin("Partial"),
+            ctx.builtin("Record")
+        ),
+        (false, false) => format!("{}<{key_ts}, {value}>", ctx.builtin("Record")),
     }
 }
 

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use super::RustType;
@@ -45,8 +47,8 @@ pub struct StructField {
     /// Whether the name came from a serde `rename` or `rename_all` attribute.
     /// Informational only — `name` is always authoritative for TypeScript output.
     pub has_explicit_rename: bool,
-    /// Whether to use undefined instead of null for Option types
-    /// Set via #[ts(optional)] attribute
+    /// An optional key consumes one outer Option, when present.
+    /// A nested Option keeps the value nullable even if the key may be omitted.
     pub use_optional: bool,
     /// Whether the field is flattened via #[serde(flatten)]
     /// If true, the field's type will be intersected with the parent type in TypeScript
@@ -117,4 +119,67 @@ pub enum VariantData {
     Tuple(Vec<RustType>),
     /// Struct variant with named fields
     Struct(Vec<StructField>),
+}
+
+impl RustEnum {
+    pub(crate) fn visit_types(&self, mut visit: impl FnMut(&RustType)) {
+        for variant in &self.variants {
+            match &variant.data {
+                VariantData::Unit => {}
+                VariantData::Tuple(types) => types.iter().for_each(&mut visit),
+                VariantData::Struct(fields) => fields.iter().for_each(|field| visit(&field.ty)),
+            }
+        }
+    }
+}
+
+impl RustTypeAlias {
+    /// Follow the outer type only. Nested type arguments stay intact and
+    /// are substituted at each hop before looking up the next alias.
+    pub(crate) fn expand<'a>(
+        ty: &RustType,
+        mut lookup: impl FnMut(&str) -> Option<(&'a str, &'a Self, &'a BTreeMap<String, RustType>)>,
+    ) -> Option<RustType> {
+        let mut current = Cow::Borrowed(ty);
+        let mut seen = HashSet::new();
+        while let RustType::Custom { name, args } = current.as_ref() {
+            let Some((key, alias, defaults)) = lookup(name) else {
+                break;
+            };
+            if !seen.insert(key) {
+                return None;
+            }
+            current = Cow::Owned(alias.instantiate(args, defaults));
+        }
+        match current {
+            Cow::Owned(value) => Some(value),
+            Cow::Borrowed(_) => None,
+        }
+    }
+
+    fn instantiate(&self, args: &[RustType], defaults: &BTreeMap<String, RustType>) -> RustType {
+        let mut bindings = HashMap::<&str, RustType>::new();
+        for (i, name) in self.generics.iter().enumerate() {
+            if let Some(arg) = args.get(i) {
+                bindings.insert(name, arg.clone());
+            } else if let Some(default) = defaults.get(name) {
+                let mut ty = default.clone();
+                substitute(&mut ty, &bindings);
+                bindings.insert(name, ty);
+            }
+        }
+        let mut target = self.target.clone();
+        substitute(&mut target, &bindings);
+        target
+    }
+}
+
+fn substitute(ty: &mut RustType, bindings: &HashMap<&str, RustType>) {
+    ty.rewrite(&mut |ty| {
+        if let RustType::Generic(param) = ty {
+            if let Some(arg) = bindings.get(param.as_str()) {
+                *ty = arg.clone();
+            }
+        }
+    });
 }

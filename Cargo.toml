@@ -3,7 +3,7 @@ members = [".", "tauri-ts-generator-derive"]
 
 [package]
 name = "tauri-ts-generator"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 rust-version = "1.80"
 description = "CLI tool to generate TypeScript bindings from Tauri commands"
@@ -41,10 +41,10 @@ path = "tests/e2e/main.rs"
 
 [dependencies]
 # Derive macro for #[ts(...)] attributes
-tauri-ts-generator-derive = { version = "0.1.0", path = "tauri-ts-generator-derive" }
+tauri-ts-generator-derive = { version = "0.1.1", path = "tauri-ts-generator-derive" }
 
 # Rust AST parsing
-syn = { version = "2.0", features = ["full", "parsing", "extra-traits"] }
+syn = { version = "2.0", features = ["full", "parsing"] }
 
 # CLI argument parsing
 clap = { version = "4.4", features = ["derive"] }
@@ -53,12 +53,18 @@ clap = { version = "4.4", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.9.8"
 
-# Directory traversal
+# Tauri argument casing, TypeScript identifiers and string literals
+heck = "0.5"
+unicode-ident = "1"
+serde_json = "1"
+
+# File discovery and staged output
 walkdir = "2.4"
+same-file = "1"
+tempfile = "3.24.0"
 
 # Error handling
 anyhow = "1.0"
 
 [dev-dependencies]
-tempfile = "3.24.0"
 insta = "1"

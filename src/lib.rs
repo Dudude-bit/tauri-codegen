@@ -39,6 +39,7 @@ pub mod diagnostics;
 pub mod generator;
 pub mod known_types;
 pub mod models;
+mod output;
 pub mod parser;
 pub mod pipeline;
 pub mod resolver;

@@ -1,230 +1,215 @@
-//! Serde attribute inspection.
-//!
-//! Every public helper below shares the same underlying walk: iterate
-//! each `#[serde(...)]` (or `#[ts(...)]`) attribute on the slice, parse
-//! its comma-separated contents into `syn::Meta` items, and inspect them.
-//! The shared `for_each_meta_in` combinator lets each helper stay a
-//! short match on the one or two metas it cares about, without repeating
-//! the boilerplate that used to sit in every function.
+//! Interpret all field, variant or container attributes in one pass.
+use syn::{punctuated::Punctuated, Attribute, Expr, Lit, Meta, Token};
 
-use syn::{Expr, Lit, Meta, MetaNameValue};
+use crate::models::RustType;
 
-use crate::utils::{
-    to_camel_case, to_kebab_case, to_pascal_case, to_screaming_kebab_case, to_screaming_snake_case,
-    to_snake_case,
-};
-
-/// Serde container attributes that affect naming / enum representation.
 #[derive(Debug, Default)]
-pub(super) struct SerdeContainerAttrs {
-    /// Value of rename_all attribute (e.g., "camelCase", "snake_case")
+pub(super) struct Attrs {
+    pub rename: Option<String>,
     pub rename_all: Option<String>,
-    /// Value of tag attribute (e.g., "type")
+    pub rename_all_fields: Option<String>,
     pub tag: Option<String>,
-    /// Value of content attribute (e.g., "content")
     pub content: Option<String>,
-    /// Whether the enum is untagged
     pub untagged: bool,
+    pub skip: bool,
+    pub flatten: bool,
+    pub transparent: bool,
+    pub default: bool,
+    optional: bool,
+    skip_if: Option<String>,
+    with: Option<String>,
 }
 
-// --- shared walk primitives -------------------------------------------
-
-/// Invoke `f(meta)` for every inner `syn::Meta` inside every
-/// `#[<namespace>(...)]` attribute on `attrs`. Non-matching attributes
-/// and unparseable bodies are silently skipped. Early exit: returning
-/// `true` from the callback stops iteration.
-fn for_each_meta_in<F: FnMut(&Meta) -> bool>(attrs: &[syn::Attribute], namespace: &str, mut f: F) {
-    for attr in attrs {
-        let Meta::List(meta_list) = &attr.meta else {
-            continue;
-        };
-        if !meta_list.path.is_ident(namespace) {
-            continue;
-        }
-        let Ok(nested) = meta_list
-            .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-        for meta in &nested {
-            if f(meta) {
-                return;
+impl Attrs {
+    pub fn parse(attrs: &[Attribute]) -> Self {
+        let mut parsed = Self::default();
+        for attr in attrs {
+            let ts = attr.path().is_ident("ts");
+            if !ts && !attr.path().is_ident("serde") {
+                continue;
             }
-        }
-    }
-}
-
-/// Extract a `&str` literal from a `NameValue` like `rename = "foo"`.
-fn string_value(nv: &MetaNameValue) -> Option<String> {
-    match &nv.value {
-        Expr::Lit(expr_lit) => match &expr_lit.lit {
-            Lit::Str(s) => Some(s.value()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-// --- public helpers ---------------------------------------------------
-
-/// Get the serde rename value from attributes if present.
-pub(super) fn get_serde_rename(attrs: &[syn::Attribute]) -> Option<String> {
-    let mut found = None;
-    for_each_meta_in(attrs, "serde", |meta| {
-        if let Meta::NameValue(nv) = meta {
-            if nv.path.is_ident("rename") {
-                if let Some(value) = string_value(nv) {
-                    found = Some(value);
-                    return true;
-                }
-            }
-        }
-        false
-    });
-    found
-}
-
-/// Check if a field has `#[ts(optional)]` and validate it's on `Option<T>`.
-pub(super) fn has_ts_optional(attrs: &[syn::Attribute], ty: &crate::models::RustType) -> bool {
-    let mut result = false;
-    for_each_meta_in(attrs, "ts", |meta| {
-        if let Meta::Path(path) = meta {
-            if path.is_ident("optional") {
-                if matches!(ty, crate::models::RustType::Option(_)) {
-                    result = true;
+            let Ok(items) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            else {
+                continue;
+            };
+            for meta in items {
+                let path = meta.path();
+                if ts {
+                    parsed.optional |= path.is_ident("optional");
+                } else if path.is_ident("rename") {
+                    merge_rename(&mut parsed.rename, &meta);
+                } else if path.is_ident("rename_all") {
+                    merge_rename(&mut parsed.rename_all, &meta);
+                } else if path.is_ident("rename_all_fields") {
+                    merge_rename(&mut parsed.rename_all_fields, &meta);
+                } else if path.is_ident("tag") {
+                    parsed.tag = value(&meta);
+                } else if path.is_ident("content") {
+                    parsed.content = value(&meta);
+                } else if path.is_ident("with") {
+                    parsed.with = value(&meta);
+                } else if path.is_ident("skip_serializing_if") {
+                    parsed.skip_if = value(&meta);
                 } else {
-                    crate::diagnostics::warn(
-                        "#[ts(optional)] is only valid on Option<T> fields, ignoring",
-                    );
-                }
-                return true;
-            }
-        }
-        false
-    });
-    result
-}
-
-/// Check if a field has `#[serde(skip)]`.
-///
-/// Note: we only check for plain `skip`, not `skip_serializing` or
-/// `skip_deserializing` — those are directional and a struct used for both
-/// input and output should still keep the other direction in TypeScript.
-pub(super) fn has_serde_skip(attrs: &[syn::Attribute]) -> bool {
-    has_serde_path_flag(attrs, "skip")
-}
-
-/// Check if a field has `#[serde(flatten)]`.
-pub(super) fn has_serde_flatten(attrs: &[syn::Attribute]) -> bool {
-    has_serde_path_flag(attrs, "flatten")
-}
-
-/// Check if a container has `#[serde(transparent)]`. Serde requires this to
-/// appear on a single-field struct and serializes directly as the inner type.
-pub(super) fn has_serde_transparent(attrs: &[syn::Attribute]) -> bool {
-    has_serde_path_flag(attrs, "transparent")
-}
-
-/// Does `attrs` contain `#[serde(<flag>)]` as a standalone path item?
-fn has_serde_path_flag(attrs: &[syn::Attribute], flag: &str) -> bool {
-    let mut result = false;
-    for_each_meta_in(attrs, "serde", |meta| {
-        if let Meta::Path(path) = meta {
-            if path.is_ident(flag) {
-                result = true;
-                return true;
-            }
-        }
-        false
-    });
-    result
-}
-
-/// Check if a field has `#[serde(default)]` or `#[serde(default = "fn")]`.
-/// Either form makes the field optional on the wire.
-pub(super) fn has_serde_default(attrs: &[syn::Attribute]) -> bool {
-    let mut result = false;
-    for_each_meta_in(attrs, "serde", |meta| match meta {
-        Meta::Path(path) if path.is_ident("default") => {
-            result = true;
-            true
-        }
-        Meta::NameValue(nv) if nv.path.is_ident("default") => {
-            result = true;
-            true
-        }
-        _ => false,
-    });
-    result
-}
-
-/// Detect `#[serde(skip_serializing_if = "Option::is_none")]` (and any
-/// other `::is_none`-suffixed predicate; users often re-export it from
-/// their own crate). Makes the TS field optional.
-pub(super) fn has_skip_serializing_if_none(attrs: &[syn::Attribute]) -> bool {
-    let mut result = false;
-    for_each_meta_in(attrs, "serde", |meta| {
-        if let Meta::NameValue(nv) = meta {
-            if nv.path.is_ident("skip_serializing_if") {
-                if let Some(value) = string_value(nv) {
-                    if value == "Option::is_none" || value.ends_with("::is_none") {
-                        result = true;
-                        return true;
-                    }
+                    parsed.skip |= path.is_ident("skip");
+                    parsed.flatten |= path.is_ident("flatten");
+                    parsed.transparent |= path.is_ident("transparent");
+                    parsed.default |= path.is_ident("default");
+                    parsed.untagged |= path.is_ident("untagged");
                 }
             }
         }
-        false
-    });
-    result
-}
+        parsed
+    }
 
-/// Parse serde container attributes (rename_all, tag, content, untagged).
-pub(super) fn parse_serde_container_attrs(attrs: &[syn::Attribute]) -> SerdeContainerAttrs {
-    let mut result = SerdeContainerAttrs::default();
-    for_each_meta_in(attrs, "serde", |meta| {
-        match meta {
-            Meta::NameValue(nv) => {
-                if nv.path.is_ident("rename_all") {
-                    result.rename_all = string_value(nv);
-                } else if nv.path.is_ident("tag") {
-                    result.tag = string_value(nv);
-                } else if nv.path.is_ident("content") {
-                    result.content = string_value(nv);
-                }
+    pub fn resolve_adapter(&mut self, scope: &crate::resolver::TypeScope<'_>) {
+        if let Some(adapter) = &self.with {
+            if let Ok(path) = syn::parse_str::<syn::Path>(adapter) {
+                self.with = scope.resolve(&path);
             }
-            Meta::Path(path) if path.is_ident("untagged") => {
-                result.untagged = true;
-            }
-            _ => {}
         }
-        false // keep walking; a container may mix several attrs
-    });
-    result
-}
+    }
 
-/// Apply a serde `rename_all` transformation to a single name.
-pub(super) fn apply_rename_all(name: &str, rename_all: &Option<String>) -> Option<String> {
-    let rule = rename_all.as_ref()?;
-    Some(match rule.as_str() {
-        "lowercase" => name.to_lowercase(),
-        "UPPERCASE" => name.to_uppercase(),
-        "camelCase" => to_camel_case(name),
-        "snake_case" => to_snake_case(name),
-        "SCREAMING_SNAKE_CASE" => to_screaming_snake_case(name),
-        "kebab-case" => to_kebab_case(name),
-        "SCREAMING-KEBAB-CASE" => to_screaming_kebab_case(name),
-        "PascalCase" => to_pascal_case(name),
-        unknown => {
-            crate::diagnostics::warn(format!(
-                "Unknown rename_all convention '{}', using original name. \
-                Supported values: lowercase, UPPERCASE, camelCase, snake_case, \
-                SCREAMING_SNAKE_CASE, kebab-case, SCREAMING-KEBAB-CASE, PascalCase",
-                unknown
+    pub fn wire_type(&self, ty: RustType) -> RustType {
+        let Some(adapter) = self
+            .with
+            .as_deref()
+            .and_then(|s| {
+                s.trim_start_matches("::")
+                    .strip_prefix("jiff::fmt::serde::timestamp::")
+            })
+            .and_then(|s| s.split_once("::"))
+        else {
+            return ty;
+        };
+        match adapter {
+            ("second" | "millisecond" | "microsecond" | "nanosecond", "required") => {
+                RustType::Primitive("i64".into())
+            }
+            ("second" | "millisecond" | "microsecond" | "nanosecond", "optional") => {
+                RustType::Option(Box::new(RustType::Primitive("i64".into())))
+            }
+            _ => ty,
+        }
+    }
+
+    pub fn field_type(
+        &self,
+        ty: RustType,
+        container_default: bool,
+        field: &str,
+        warnings: &mut Vec<String>,
+    ) -> (RustType, bool) {
+        let ty = self.wire_type(ty);
+        let option = matches!(&ty, RustType::Option(_));
+        let alias = matches!(&ty, RustType::Custom { .. });
+        if self.optional && !option && !alias {
+            warnings.push(format!(
+                "field '{field}': #[ts(optional)] is only valid on Option<T> fields, ignoring"
             ));
-            name.to_string()
+        }
+        let omit_none = self
+            .skip_if
+            .as_deref()
+            .is_some_and(|s| s.ends_with("::is_none"));
+        if (option || alias) && (self.optional || omit_none) {
+            return (ty, true);
+        }
+        let optional = self.default || container_default || self.skip_if.is_some();
+        // The outer Option is consumed by the '?' marker. A defaulted
+        // Option<T> may also be present with a JSON null value.
+        if optional && (option || alias) && !self.flatten {
+            (RustType::Option(Box::new(ty)), true)
+        } else {
+            (ty, optional)
+        }
+    }
+}
+
+fn merge_rename(target: &mut Option<String>, meta: &Meta) {
+    if let Meta::List(list) = meta {
+        if let Ok(items) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+            for item in items {
+                if item.path().is_ident("serialize")
+                    || (target.is_none() && item.path().is_ident("deserialize"))
+                {
+                    *target = value(&item);
+                }
+            }
+        }
+    } else {
+        *target = value(meta);
+    }
+}
+
+fn value(meta: &Meta) -> Option<String> {
+    let Meta::NameValue(nv) = meta else {
+        return None;
+    };
+    let Expr::Lit(lit) = &nv.value else {
+        return None;
+    };
+    let Lit::Str(s) = &lit.lit else { return None };
+    Some(s.value())
+}
+
+pub(super) fn rename_field(name: &str, rule: Option<&str>) -> Option<String> {
+    let rule = rule?;
+    Some(match rule {
+        "lowercase" | "snake_case" => name.into(),
+        "UPPERCASE" | "SCREAMING_SNAKE_CASE" => name.to_ascii_uppercase(),
+        "kebab-case" => name.replace('_', "-"),
+        "SCREAMING-KEBAB-CASE" => name.to_ascii_uppercase().replace('_', "-"),
+        "camelCase" | "PascalCase" => {
+            let mut out = String::with_capacity(name.len());
+            for word in name.split('_').filter(|w| !w.is_empty()) {
+                let mut chars = word.chars();
+                if let Some(first) = chars.next() {
+                    out.push(if out.is_empty() && rule == "camelCase" {
+                        first.to_ascii_lowercase()
+                    } else {
+                        first.to_ascii_uppercase()
+                    });
+                    out.push_str(chars.as_str());
+                }
+            }
+            out
+        }
+        _ => {
+            crate::diagnostics::warn(format!(
+                "Unknown rename_all convention '{rule}', using original name"
+            ));
+            name.into()
         }
     })
+}
+
+// Serde treats each capital in a variant as a boundary, including acronyms.
+pub(super) fn rename_variant(name: &str, rule: Option<&str>) -> Option<String> {
+    let rule = rule?;
+    match rule {
+        "PascalCase" => Some(name.into()),
+        "lowercase" => Some(name.to_ascii_lowercase()),
+        "UPPERCASE" => Some(name.to_ascii_uppercase()),
+        "camelCase" => {
+            let mut out = name.to_owned();
+            if let Some(first) = out.get_mut(..1) {
+                first.make_ascii_lowercase();
+            }
+            Some(out)
+        }
+        "snake_case" | "kebab-case" | "SCREAMING_SNAKE_CASE" | "SCREAMING-KEBAB-CASE" => {
+            let mut snake = String::with_capacity(name.len());
+            for c in name.chars() {
+                if c.is_uppercase() && !snake.is_empty() {
+                    snake.push('_');
+                }
+                snake.push(c.to_ascii_lowercase());
+            }
+            rename_field(&snake, Some(rule))
+        }
+        _ => rename_field(name, Some(rule)),
+    }
 }
 
 #[cfg(test)]
@@ -243,9 +228,6 @@ mod tests {
 
     #[test]
     fn parse_container_attrs_collects_all_keys_in_one_pass() {
-        // Multi-attribute input: rename_all + tag + content on one enum.
-        // The shared `for_each_meta_in` walker must return `false` from the
-        // callback to keep collecting across multiple meta items.
         let attrs = attrs_of(
             r#"
             #[derive(Serialize, Deserialize)]
@@ -253,7 +235,7 @@ mod tests {
             pub enum E { A, B }
             "#,
         );
-        let parsed = parse_serde_container_attrs(&attrs);
+        let parsed = Attrs::parse(&attrs);
         assert_eq!(parsed.rename_all.as_deref(), Some("snake_case"));
         assert_eq!(parsed.tag.as_deref(), Some("kind"));
         assert_eq!(parsed.content.as_deref(), Some("data"));
@@ -272,7 +254,7 @@ mod tests {
             pub struct S;
             "#,
         );
-        let parsed = parse_serde_container_attrs(&attrs);
+        let parsed = Attrs::parse(&attrs);
         assert_eq!(parsed.rename_all.as_deref(), Some("camelCase"));
         assert_eq!(parsed.tag.as_deref(), Some("type"));
     }
@@ -286,7 +268,7 @@ mod tests {
             pub enum E { A, B }
             "#,
         );
-        let parsed = parse_serde_container_attrs(&attrs);
+        let parsed = Attrs::parse(&attrs);
         assert!(parsed.untagged);
         assert_eq!(parsed.rename_all.as_deref(), Some("lowercase"));
     }

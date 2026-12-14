@@ -37,34 +37,71 @@ pub enum RustType {
 /// Both the command collector (what types are reachable?) and the
 /// import collector (what types are referenced in a generated file?)
 /// need the same recursion; only the visitor action differs.
-pub fn walk_custom_type_names<F: FnMut(&str)>(ty: &RustType, visit: &mut F) {
-    match ty {
-        RustType::Custom { name, args } => {
+pub fn walk_custom_type_names<'a, F: FnMut(&'a str)>(ty: &'a RustType, visit: &mut F) {
+    ty.walk(&mut |ty| {
+        if let RustType::Custom { name, .. } = ty {
             visit(name);
-            for arg in args {
-                walk_custom_type_names(arg, visit);
-            }
         }
-        RustType::Vec(inner)
-        | RustType::Option(inner)
-        | RustType::Result(inner)
-        | RustType::Channel(inner) => {
-            walk_custom_type_names(inner, visit);
-        }
-        RustType::HashMap { key, value } => {
-            walk_custom_type_names(key, visit);
-            walk_custom_type_names(value, visit);
-        }
-        RustType::Tuple(types) => {
-            for t in types {
-                walk_custom_type_names(t, visit);
-            }
-        }
-        RustType::Primitive(_) | RustType::Generic(_) | RustType::Unit | RustType::Unknown(_) => {}
-    }
+    });
 }
 
 impl RustType {
+    pub(crate) fn walk<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
+        self.walk_while(&mut |ty| {
+            visit(ty);
+            true
+        });
+    }
+
+    pub(crate) fn walk_while<'a>(&'a self, visit: &mut impl FnMut(&'a Self) -> bool) {
+        if !visit(self) {
+            return;
+        }
+        match self {
+            Self::Custom { args, .. } | Self::Tuple(args) => {
+                for arg in args {
+                    arg.walk_while(visit);
+                }
+            }
+            Self::Vec(inner) | Self::Option(inner) | Self::Result(inner) | Self::Channel(inner) => {
+                inner.walk_while(visit)
+            }
+            Self::HashMap { key, value } => {
+                key.walk_while(visit);
+                value.walk_while(visit);
+            }
+            Self::Primitive(_) | Self::Generic(_) | Self::Unit | Self::Unknown(_) => {}
+        }
+    }
+
+    pub(crate) fn rewrite(&mut self, visit: &mut impl FnMut(&mut Self)) {
+        match self {
+            Self::Custom { args, .. } | Self::Tuple(args) => {
+                for arg in args {
+                    arg.rewrite(visit);
+                }
+            }
+            Self::Vec(inner) | Self::Option(inner) | Self::Result(inner) | Self::Channel(inner) => {
+                inner.rewrite(visit)
+            }
+            Self::HashMap { key, value } => {
+                key.rewrite(visit);
+                value.rewrite(visit);
+            }
+            Self::Primitive(_) | Self::Generic(_) | Self::Unit | Self::Unknown(_) => {}
+        }
+        visit(self);
+    }
+
+    pub(crate) fn as_command_result(&self) -> Option<Self> {
+        match self {
+            Self::Custom { name, args } if name == crate::known_types::SERIALIZED_RESULT => {
+                args.first().map(|ok| Self::Result(Box::new(ok.clone())))
+            }
+            _ => None,
+        }
+    }
+
     /// Shorthand for a non-generic `Custom` reference — avoids the
     /// `{ name: …, args: vec![] }` boilerplate at every construction site.
     pub fn custom(name: impl Into<String>) -> Self {
