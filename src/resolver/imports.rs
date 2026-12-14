@@ -2,6 +2,7 @@
 //! `use` trees, registering local type definitions, converting file paths to
 //! module paths, and tracking cargo-expand-only types.
 
+use crate::parser::{type_parser::visit_definitions, ParseOptions};
 use anyhow::Result;
 use std::path::Path;
 use syn::{Item, UseTree};
@@ -29,27 +30,58 @@ impl ModuleResolver {
     /// Parse a file and extract its scope (imports, local types, submodules)
     pub fn parse_file(&mut self, path: &Path, content: &str, base_path: &Path) -> Result<()> {
         let syntax = syn::parse_file(content)?;
+        self.index_file(path, &syntax.items, base_path);
+        self.index_definitions(path, &syntax.items);
+        Ok(())
+    }
 
+    pub(crate) fn index_definitions(&mut self, path: &Path, items: &[Item]) {
+        let mut definitions = std::mem::take(&mut self.definitions);
+        visit_definitions(
+            items,
+            path,
+            ParseOptions::SOURCE_ALL,
+            self,
+            |module, def| {
+                let key = format!("{module}::{}", def.name());
+                definitions
+                    .entry(def.name().to_owned())
+                    .or_default()
+                    .push((key, def));
+            },
+        );
+        self.definitions = definitions;
+    }
+
+    pub(crate) fn index_file(&mut self, path: &Path, items: &[Item], base_path: &Path) {
+        if let Some(previous) = self.files.remove(path) {
+            self.scopes.retain(|_, (source, _)| source != path);
+            for name in previous.local_types.keys() {
+                if let Some(files) = self.type_definitions.get_mut(name) {
+                    files.retain(|file| file != path);
+                    if files.is_empty() {
+                        self.type_definitions.remove(name);
+                    }
+                }
+                if let Some(definitions) = self.definitions.get_mut(name) {
+                    definitions.retain(|(_, def)| def.source() != path);
+                    if definitions.is_empty() {
+                        self.definitions.remove(name);
+                    }
+                }
+            }
+        }
         let mut scope = FileScope {
             module_path: self.path_to_module(path, base_path),
             ..Default::default()
         };
 
-        self.index_module(
-            &self.module_key(&scope, path),
-            &syntax.items,
-            path,
-            &mut scope,
-        );
+        self.index_module(&self.module_key(&scope, path), items, path, &mut scope);
         for name in scope.local_types.keys() {
             self.register_type_definition(name, path);
         }
 
-        self.module_to_file
-            .insert(scope.module_path.clone(), path.to_path_buf());
         self.files.insert(path.to_path_buf(), scope);
-
-        Ok(())
     }
 
     /// Keep lexical imports separate. The existing file-level index still

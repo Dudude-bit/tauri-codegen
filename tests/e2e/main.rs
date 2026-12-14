@@ -16,6 +16,7 @@ mod basic;
 mod channels;
 mod errors;
 mod init;
+mod modules;
 mod path_qualified;
 mod recursive;
 mod rename_all;

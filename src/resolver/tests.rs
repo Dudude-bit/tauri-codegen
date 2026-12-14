@@ -7,6 +7,71 @@ fn base_path() -> PathBuf {
 }
 
 #[test]
+fn reparsing_replaces_the_files_old_declarations() {
+    let mut resolver = ModuleResolver::new();
+    let file = base_path().join("model.rs");
+    resolver
+        .parse_file(&file, "pub struct Old;", &base_path())
+        .unwrap();
+    resolver
+        .parse_file(&file, "pub struct New;", &base_path())
+        .unwrap();
+    assert_eq!(
+        resolver.resolve_type("Old", &file),
+        ResolutionResult::NotFound
+    );
+    assert!(resolver.type_definitions_for("Old").is_none());
+    assert_eq!(
+        resolver.resolve_type("New", &file),
+        ResolutionResult::Found(file)
+    );
+}
+
+#[test]
+fn alias_chains_end_at_a_real_target_or_a_cycle() {
+    let mut resolver = ModuleResolver::new();
+    let file = base_path().join("lib.rs");
+    resolver
+        .parse_file(
+            &file,
+            r#"
+        type A = B; type B = C; type C = D; type D = E; type E = F;
+        type F = G; type G = H; type H = I; type I = J; type J = K;
+        type K = tauri::State<'static, App>;
+        type Left = Right; type Right = Left;
+    "#,
+            &base_path(),
+        )
+        .unwrap();
+    assert_eq!(
+        resolver.resolve_alias_target("A", &file).as_deref(),
+        Some("State")
+    );
+    assert_eq!(resolver.resolve_alias_target("Left", &file), None);
+}
+
+#[test]
+fn a_name_imported_from_two_globs_is_ambiguous() {
+    let mut resolver = ModuleResolver::new();
+    let source = base_path().join("lib.rs");
+    for module in ["a", "b"] {
+        resolver
+            .parse_file(
+                &base_path().join(format!("{module}.rs")),
+                "pub struct User;",
+                &base_path(),
+            )
+            .unwrap();
+    }
+    resolver
+        .parse_file(&source, "mod a; mod b; use a::*; use b::*;", &base_path())
+        .unwrap();
+    assert!(
+        matches!(resolver.resolve_type("User", &source), ResolutionResult::Ambiguous(files) if files.len() == 2)
+    );
+}
+
+#[test]
 fn test_resolve_local_type() {
     let mut resolver = ModuleResolver::new();
     let code = "struct User;";

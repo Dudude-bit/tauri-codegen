@@ -46,6 +46,11 @@ pub(super) fn parse_in_scope(
 
                 let origin = scope.resolve(&type_path.path);
                 let resolved = origin.as_deref().unwrap_or(&name);
+                if let Some(tauri_type) = resolved.strip_prefix("tauri::") {
+                    if crate::known_types::is_tauri_special_type(tauri_type) {
+                        return RustType::custom(resolved);
+                    }
+                }
                 if JIFF_STRING_TYPES.contains(&resolved) {
                     return RustType::Primitive(crate::utils::simple_name(resolved).to_owned());
                 }
@@ -72,28 +77,28 @@ pub(super) fn parse_in_scope(
                 match name.as_str() {
                     "Vec" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Vec(Box::new(parse(&inner)))
+                            RustType::Vec(Box::new(parse(inner)))
                         } else {
                             RustType::Unknown("Vec<?>".to_string())
                         }
                     }
                     "Option" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Option(Box::new(parse(&inner)))
+                            RustType::Option(Box::new(parse(inner)))
                         } else {
                             RustType::Unknown("Option<?>".to_string())
                         }
                     }
                     "Result" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Result(Box::new(parse(&inner)))
+                            RustType::Result(Box::new(parse(inner)))
                         } else {
                             RustType::Unknown("Result<?>".to_string())
                         }
                     }
                     "Channel" => {
                         if let Some(inner) = extract_single_generic(&segment.arguments) {
-                            RustType::Channel(Box::new(parse(&inner)))
+                            RustType::Channel(Box::new(parse(inner)))
                         } else {
                             RustType::Unknown("Channel<?>".to_string())
                         }
@@ -102,8 +107,8 @@ pub(super) fn parse_in_scope(
                     "HashMap" | "BTreeMap" => {
                         if let Some((key, value)) = extract_two_generics(&segment.arguments) {
                             RustType::HashMap {
-                                key: Box::new(parse(&key)),
-                                value: Box::new(parse(&value)),
+                                key: Box::new(parse(key)),
+                                value: Box::new(parse(value)),
                             }
                         } else {
                             RustType::Unknown("HashMap<?, ?>".to_string())
@@ -116,7 +121,7 @@ pub(super) fn parse_in_scope(
                     // the leading lifetime argument when extracting the type parameter.
                     "Box" | "Rc" | "Arc" | "Cow" => {
                         if let Some(inner) = extract_first_type_arg(&segment.arguments) {
-                            parse(&inner)
+                            parse(inner)
                         } else {
                             RustType::Unknown(format!("{}<?>", name))
                         }
@@ -184,10 +189,10 @@ pub(super) fn parse_in_scope(
 }
 
 /// Extract a single generic type argument (for Vec<T>, Option<T>)
-fn extract_single_generic(args: &PathArguments) -> Option<Type> {
+fn extract_single_generic(args: &PathArguments) -> Option<&Type> {
     if let PathArguments::AngleBracketed(angle) = args {
         if let Some(GenericArgument::Type(ty)) = angle.args.first() {
-            return Some(ty.clone());
+            return Some(ty);
         }
     }
     None
@@ -195,11 +200,11 @@ fn extract_single_generic(args: &PathArguments) -> Option<Type> {
 
 /// Extract the first type argument, skipping lifetimes and const generics.
 /// Needed for wrappers like Cow<'a, T> where the first arg is a lifetime.
-fn extract_first_type_arg(args: &PathArguments) -> Option<Type> {
+fn extract_first_type_arg(args: &PathArguments) -> Option<&Type> {
     if let PathArguments::AngleBracketed(angle) = args {
         for arg in &angle.args {
             if let GenericArgument::Type(ty) = arg {
-                return Some(ty.clone());
+                return Some(ty);
             }
         }
     }
@@ -207,13 +212,13 @@ fn extract_first_type_arg(args: &PathArguments) -> Option<Type> {
 }
 
 /// Extract two generic type arguments (for HashMap<K, V>)
-fn extract_two_generics(args: &PathArguments) -> Option<(Type, Type)> {
+fn extract_two_generics(args: &PathArguments) -> Option<(&Type, &Type)> {
     if let PathArguments::AngleBracketed(angle) = args {
         let mut iter = angle.args.iter();
         if let (Some(GenericArgument::Type(first)), Some(GenericArgument::Type(second))) =
             (iter.next(), iter.next())
         {
-            return Some((first.clone(), second.clone()));
+            return Some((first, second));
         }
     }
     None

@@ -13,18 +13,65 @@ use super::type_extractor::parse_in_scope;
 pub fn parse_commands(content: &str, source_file: &Path) -> Result<Vec<TauriCommand>> {
     let syntax = syn::parse_file(content)?;
     let resolver = ModuleResolver::for_items(&syntax.items);
-    Ok(commands_in_scope(&syntax.items, source_file, &resolver))
+    Ok(commands_in_scope(
+        &syntax.items,
+        source_file,
+        &resolver,
+        false,
+    ))
+}
+
+/// Parse commands from `cargo expand` output. Tauri replaces the attribute
+/// with a sibling `use __cmd__name` item. Original `rename_all` metadata is
+/// unavailable on commands generated entirely by macros.
+pub fn parse_expanded_commands(content: &str, source_file: &Path) -> Result<Vec<TauriCommand>> {
+    let syntax = syn::parse_file(content)?;
+    let resolver = ModuleResolver::for_items(&syntax.items);
+    Ok(commands_in_scope(
+        &syntax.items,
+        source_file,
+        &resolver,
+        true,
+    ))
+}
+
+// Import resolution needs the full module index, but no function bodies.
+pub(crate) fn retain_bindings(items: &mut Vec<syn::Item>) {
+    items.retain_mut(|item| match item {
+        syn::Item::Struct(_) | syn::Item::Enum(_) | syn::Item::Type(_) => true,
+        syn::Item::Fn(f) if f.attrs.iter().any(is_tauri_command_attr) => {
+            f.block.stmts = Vec::new();
+            true
+        }
+        syn::Item::Impl(block) => {
+            block.items.retain_mut(|item| match item {
+                syn::ImplItem::Fn(f) if f.attrs.iter().any(is_tauri_command_attr) => {
+                    f.block.stmts = Vec::new();
+                    true
+                }
+                _ => false,
+            });
+            !block.items.is_empty()
+        }
+        syn::Item::Mod(m) => m.content.as_mut().is_some_and(|(_, inner)| {
+            retain_bindings(inner);
+            !inner.is_empty()
+        }),
+        _ => false,
+    });
+    items.shrink_to_fit();
 }
 
 pub(crate) fn commands_in_scope(
     items: &[syn::Item],
     source_file: &Path,
     resolver: &ModuleResolver,
+    expanded: bool,
 ) -> Vec<TauriCommand> {
     let mut commands = Vec::new();
     walk_for_commands(
         items,
-        &|_sig, attrs| attrs.iter().any(is_tauri_command_attr),
+        expanded,
         source_file,
         &resolver.type_scope(source_file),
         &mut commands,
@@ -32,132 +79,42 @@ pub(crate) fn commands_in_scope(
     commands
 }
 
-/// Parse Tauri commands from `cargo expand` output.
-///
-/// `#[tauri::command]` is a procedural macro, so by the time the source
-/// has been through `cargo expand` the attribute is gone — the original
-/// `fn name(...)` remains, and the macro has emitted a sibling
-/// `pub use __cmd__name;` re-export. The re-export is what Tauri's
-/// `generate_handler!` macro keys off, so it is the most reliable
-/// post-expansion marker we have.
-///
-/// Strategy: walk the expanded module tree, collect every `__cmd__X`
-/// name that appears in a `use` item, then walk again and accept any
-/// `fn X(...)` whose name matches. This catches commands emitted by a
-/// `macro_rules!` that stamps out N `#[tauri::command]` items —
-/// [`parse_commands`] cannot see them because the attribute the macro
-/// generated has already been consumed by expansion.
-///
-/// # Caveats
-///
-/// * **`__cmd__X` is a Tauri-internal naming convention.** A user who
-///   manually defines `pub use __cmd__foo;` for unrelated reasons would
-///   produce a phantom command. In practice this is a non-issue —
-///   intended for the output of `cargo expand`, where the prefix only
-///   appears as a Tauri-emitted marker.
-/// * **`rename_all` is unrecoverable on this path.** Expansion
-///   consumes the `#[tauri::command(rename_all = "...")]` attribute on
-///   the `lib` side and leaves only a `pub use __cmd__X;` re-export;
-///   the body that bakes the renaming in is generated *on the consumer
-///   side* by `tauri::generate_handler!`, which lives in a different
-///   crate (`main.rs`) and is not part of the expanded output we're
-///   parsing. There is no recovery path short of cross-crate macro
-///   expansion. Macro-generated `#[tauri::command]` items that depend
-///   on `rename_all` will therefore be emitted with default casing;
-///   write the command directly in source (so `parse_commands` picks
-///   up the intact attribute) if that matters.
-pub fn parse_expanded_commands(content: &str, source_file: &Path) -> Result<Vec<TauriCommand>> {
-    let syntax = syn::parse_file(content)?;
-    let resolver = ModuleResolver::for_items(&syntax.items);
-    let mut command_names = std::collections::HashSet::new();
-    collect_expanded_command_names(&syntax.items, &mut command_names);
-
-    let mut commands = Vec::new();
-    walk_for_commands(
-        &syntax.items,
-        &|sig, _attrs| command_names.contains(&sig.ident.to_string()),
-        source_file,
-        &resolver.type_scope(source_file),
-        &mut commands,
-    );
-    Ok(commands)
-}
-
-/// Single walker shared by [`parse_commands`] and
-/// [`parse_expanded_commands`]. Recursively descends into inline
-/// modules and impl blocks at any depth, applying `is_command` to each
-/// function signature + attribute list to decide whether to materialise
-/// a `TauriCommand`.
-///
-/// The two call sites differ only in the predicate they supply
-/// (attribute check vs name-set check), so the walker stays generic
-/// over `Fn(&Signature, &[Attribute]) -> bool`.
-fn walk_for_commands<F>(
+fn walk_for_commands(
     items: &[syn::Item],
-    is_command: &F,
+    expanded: bool,
     source_file: &Path,
     scope: &TypeScope<'_>,
     out: &mut Vec<TauriCommand>,
-) where
-    F: Fn(&syn::Signature, &[syn::Attribute]) -> bool,
-{
+) {
+    let mut markers = std::collections::HashSet::new();
+    if expanded {
+        for item in items {
+            if let syn::Item::Use(u) = item {
+                walk_use_tree(&u.tree, &mut markers);
+            }
+        }
+    }
+    let command = |sig: &syn::Signature, attrs: &[syn::Attribute]| {
+        let selected = if expanded {
+            markers.contains(&sig.ident.to_string())
+        } else {
+            attrs.iter().any(is_tauri_command_attr)
+        };
+        selected.then(|| parse_command_from_signature(sig, attrs, source_file, scope))
+    };
     for item in items {
         match item {
-            syn::Item::Fn(func) if is_command(&func.sig, &func.attrs) => {
-                out.push(parse_command_from_signature(
-                    &func.sig,
-                    &func.attrs,
-                    source_file,
-                    scope,
-                ));
-            }
-            syn::Item::Impl(impl_block) => {
-                for impl_item in &impl_block.items {
-                    if let syn::ImplItem::Fn(method) = impl_item {
-                        if is_command(&method.sig, &method.attrs) {
-                            out.push(parse_command_from_signature(
-                                &method.sig,
-                                &method.attrs,
-                                source_file,
-                                scope,
-                            ));
-                        }
+            syn::Item::Fn(f) => out.extend(command(&f.sig, &f.attrs)),
+            syn::Item::Impl(block) => {
+                for method in &block.items {
+                    if let syn::ImplItem::Fn(f) = method {
+                        out.extend(command(&f.sig, &f.attrs));
                     }
                 }
             }
-            syn::Item::Mod(module) => {
-                if let Some((_, inner)) = &module.content {
-                    walk_for_commands(
-                        inner,
-                        is_command,
-                        source_file,
-                        &scope.child(&module.ident),
-                        out,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Recursively gather every `X` from `pub use __cmd__X;` (and bare
-/// `use __cmd__X;`) anywhere in the tree, descending into inline
-/// modules. Tauri's expansion of `#[tauri::command]` emits exactly one
-/// such re-export per command, so the set of names this returns is the
-/// authoritative list of commands defined under `items`.
-fn collect_expanded_command_names(
-    items: &[syn::Item],
-    names: &mut std::collections::HashSet<String>,
-) {
-    for item in items {
-        match item {
-            syn::Item::Use(use_item) => {
-                walk_use_tree(&use_item.tree, names);
-            }
-            syn::Item::Mod(module) => {
-                if let Some((_, inner)) = &module.content {
-                    collect_expanded_command_names(inner, names);
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    walk_for_commands(inner, expanded, source_file, &scope.child(&m.ident), out);
                 }
             }
             _ => {}

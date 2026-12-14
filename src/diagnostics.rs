@@ -82,6 +82,18 @@ pub fn install(diag: Diagnostics) {
     CURRENT.with(|c| c.set(diag));
 }
 
+pub(crate) struct Restore(Diagnostics);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        install(self.0);
+    }
+}
+
+pub(crate) fn enter(diag: Diagnostics) -> Restore {
+    Restore(CURRENT.with(|c| c.replace(diag)))
+}
+
 /// Read the ambient sink. Returns the silent default if `install` was
 /// never called on this thread (tests, library users).
 pub fn current() -> Diagnostics {

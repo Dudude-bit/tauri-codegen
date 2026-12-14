@@ -37,7 +37,7 @@ pub enum RustType {
 /// Both the command collector (what types are reachable?) and the
 /// import collector (what types are referenced in a generated file?)
 /// need the same recursion; only the visitor action differs.
-pub fn walk_custom_type_names<F: FnMut(&str)>(ty: &RustType, visit: &mut F) {
+pub fn walk_custom_type_names<'a, F: FnMut(&'a str)>(ty: &'a RustType, visit: &mut F) {
     match ty {
         RustType::Custom { name, args } => {
             visit(name);

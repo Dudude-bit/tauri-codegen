@@ -26,16 +26,17 @@ impl Scanner {
         for entry in WalkDir::new(&self.source_dir)
             .follow_links(true)
             .into_iter()
-            .filter_entry(|e| !self.is_excluded(e.path()))
+            .filter_entry(|e| e.depth() == 0 || !self.is_excluded(Path::new(e.file_name())))
         {
             let entry = entry?;
             let path = entry.path();
 
-            if path.is_file() && self.is_rust_file(path) {
-                rust_files.push(path.to_path_buf());
+            if entry.file_type().is_file() && self.is_rust_file(path) {
+                rust_files.push(entry.into_path());
             }
         }
 
+        rust_files.sort_unstable();
         Ok(rust_files)
     }
 
@@ -47,18 +48,11 @@ impl Scanner {
     /// Check if a path should be excluded
     /// Uses component-based matching for more precise exclusion
     fn is_excluded(&self, path: &Path) -> bool {
-        for pattern in &self.exclude_patterns {
-            // Check each path component for an exact match
-            for component in path.components() {
-                if let std::path::Component::Normal(name) = component {
-                    if name.to_string_lossy() == *pattern {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
+        path.components().any(|part| {
+            self.exclude_patterns
+                .iter()
+                .any(|name| part.as_os_str() == name.as_str())
+        })
     }
 }
 
@@ -67,6 +61,18 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn exclusions_apply_only_below_the_configured_source_root() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("target/app/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("lib.rs"), "pub struct Model;").unwrap();
+        let files = Scanner::new(src.clone(), vec!["target".into()])
+            .scan()
+            .unwrap();
+        assert_eq!(files, [src.join("lib.rs")]);
+    }
 
     #[test]
     fn test_is_rust_file() {

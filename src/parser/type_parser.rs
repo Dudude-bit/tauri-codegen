@@ -98,108 +98,121 @@ pub fn parse_types(
     ))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum Definition {
+    Struct(RustStruct),
+    Enum(RustEnum),
+    Alias(RustTypeAlias),
+}
+
+impl Definition {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Struct(s) => &s.name,
+            Self::Enum(e) => &e.name,
+            Self::Alias(a) => &a.name,
+        }
+    }
+
+    pub(crate) fn generics(&self) -> &[String] {
+        match self {
+            Self::Struct(s) => &s.generics,
+            Self::Enum(e) => &e.generics,
+            Self::Alias(a) => &a.generics,
+        }
+    }
+
+    pub(crate) fn source(&self) -> &Path {
+        match self {
+            Self::Struct(s) => &s.source_file,
+            Self::Enum(e) => &e.source_file,
+            Self::Alias(a) => &a.source_file,
+        }
+    }
+}
+
 pub(crate) fn types_in_scope(
     items: &[Item],
     source_file: &Path,
     options: ParseOptions,
     resolver: &ModuleResolver,
 ) -> ParsedTypes {
-    let ParseOptions {
-        expanded,
-        include_all,
-    } = options;
     let mut parsed = ParsedTypes::default();
+    visit_definitions(items, source_file, options, resolver, |_, def| match def {
+        Definition::Struct(s) => parsed.structs.push(s),
+        Definition::Enum(e) => parsed.enums.push(e),
+        Definition::Alias(a) => parsed.aliases.push(a),
+    });
+    parsed
+}
 
-    // For expanded code, first collect all types that have Serialize/Deserialize impls
-    let serializable_types = if expanded {
+pub(crate) fn visit_definitions(
+    items: &[Item],
+    source_file: &Path,
+    options: ParseOptions,
+    resolver: &ModuleResolver,
+    mut visit: impl FnMut(&str, Definition),
+) {
+    let serializable = if options.expanded && !options.include_all {
         collect_serializable_types(items)
     } else {
         HashSet::new()
     };
-
     parse_items(
         items,
         source_file,
-        expanded,
-        include_all,
-        &serializable_types,
+        options,
+        &serializable,
         &resolver.type_scope(source_file),
-        &mut parsed,
+        &mut visit,
     );
-
-    parsed
 }
 
-/// Recursively parse items from a list
 fn parse_items(
     items: &[Item],
     source_file: &Path,
-    expanded: bool,
-    include_all: bool,
-    serializable_types: &HashSet<String>,
+    options: ParseOptions,
+    serializable: &HashSet<String>,
     scope: &TypeScope<'_>,
-    parsed: &mut ParsedTypes,
+    visit: &mut impl FnMut(&str, Definition),
 ) {
+    let include = |ident: &syn::Ident, attrs: &[syn::Attribute]| {
+        options.include_all
+            || is_serializable(attrs)
+            || (options.expanded && serializable.contains(&ident.to_string()))
+    };
     for item in items {
-        match item {
-            Item::Struct(item_struct) => {
-                let name = item_struct.ident.to_string();
-                let should_include = if include_all {
-                    true
-                } else if expanded {
-                    // For expanded code: check impl Serialize/Deserialize OR serde attrs on fields
-                    serializable_types.contains(&name)
-                        || is_serializable(&item_struct.attrs)
-                        || has_serde_field_attrs(item_struct)
-                } else {
-                    is_serializable(&item_struct.attrs)
-                };
-
-                if should_include {
-                    if let Some(s) = parse_struct(item_struct, source_file, scope) {
-                        parsed.structs.push(s);
-                    }
-                }
+        let def = match item {
+            Item::Struct(s)
+                if include(&s.ident, &s.attrs)
+                    || (options.expanded && has_serde_field_attrs(s)) =>
+            {
+                parse_struct(s, source_file, scope).map(Definition::Struct)
             }
-            Item::Enum(item_enum) => {
-                let name = item_enum.ident.to_string();
-                let should_include = if include_all {
-                    true
-                } else if expanded {
-                    // For expanded code: check impl Serialize/Deserialize OR serde attrs on variants
-                    serializable_types.contains(&name)
-                        || is_serializable(&item_enum.attrs)
-                        || has_serde_variant_attrs(item_enum)
-                } else {
-                    is_serializable(&item_enum.attrs)
-                };
-
-                if should_include {
-                    if let Some(e) = parse_enum(item_enum, source_file, scope) {
-                        parsed.enums.push(e);
-                    }
-                }
+            Item::Enum(e)
+                if include(&e.ident, &e.attrs)
+                    || (options.expanded && has_serde_variant_attrs(e)) =>
+            {
+                parse_enum(e, source_file, scope).map(Definition::Enum)
             }
-            Item::Type(item_type) => {
-                if let Some(alias) = parse_alias(item_type, source_file, scope) {
-                    parsed.aliases.push(alias);
-                }
-            }
-            Item::Mod(module) => {
-                // Also parse types inside modules (recursively)
-                if let Some((_, mod_items)) = &module.content {
+            Item::Type(t) => parse_alias(t, source_file, scope).map(Definition::Alias),
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
                     parse_items(
-                        mod_items,
+                        inner,
                         source_file,
-                        expanded,
-                        include_all,
-                        serializable_types,
-                        &scope.child(&module.ident),
-                        parsed,
+                        options,
+                        serializable,
+                        &scope.child(&m.ident),
+                        visit,
                     );
                 }
+                continue;
             }
-            _ => {}
+            _ => continue,
+        };
+        if let Some(def) = def {
+            visit(&scope.module, def);
         }
     }
 }

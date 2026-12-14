@@ -1,6 +1,6 @@
 //! Resolve imported paths before reducing external types to their wire format.
 
-use super::{FileScope, ModuleResolver, ResolutionResult};
+use super::{FileScope, ModuleResolver};
 use crate::known_types::JIFF_STRING_TYPES;
 use std::collections::HashMap;
 use std::path::Path;
@@ -8,7 +8,7 @@ use syn::Item;
 
 pub(crate) struct TypeScope<'a> {
     resolver: &'a ModuleResolver,
-    module: String,
+    pub(crate) module: String,
 }
 
 const BINARY_ROOT: &str = "crate::main.rs";
@@ -33,19 +33,9 @@ impl ModuleResolver {
         scope.module_path.join("::")
     }
 
-    pub(super) fn scoped_type(&self, path: &str) -> Option<ResolutionResult> {
+    pub(crate) fn canonical_name(&self, path: &str) -> Option<String> {
         let (module, name) = path.rsplit_once("::")?;
-        let target = self.member(module, name, &mut HashMap::new())?;
-        let (owner, original) = target.rsplit_once("::")?;
-        let (source, scope) = self.scopes.get(owner)?;
-        if !scope.local_types.contains_key(original) {
-            return None;
-        }
-        Some(if original == name {
-            ResolutionResult::Found(source.clone())
-        } else {
-            ResolutionResult::FoundWithAlias(source.clone(), original.to_owned())
-        })
+        self.member(module, name, &mut HashMap::new())
     }
 
     pub(crate) fn for_items(items: &[Item]) -> Self {
@@ -71,7 +61,7 @@ impl ModuleResolver {
         }
     }
 
-    fn resolve_path_in(
+    pub(super) fn resolve_path_in(
         &self,
         module: &str,
         path: &[String],
@@ -120,7 +110,7 @@ impl ModuleResolver {
         let result = if let Some(import) = scope.imports.get(name) {
             self.resolve_path_in(module, &import.path, seen)
         } else {
-            scope.wildcard_imports.iter().find_map(|path| {
+            let mut candidates = scope.wildcard_imports.iter().filter_map(|path| {
                 let source = self.resolve_path_in(module, path, seen)?;
                 let candidate = format!("{source}::{name}");
                 if JIFF_STRING_TYPES.contains(&candidate.as_str()) {
@@ -128,7 +118,9 @@ impl ModuleResolver {
                 } else {
                     self.member(&source, name, seen)
                 }
-            })
+            });
+            let first = candidates.next();
+            first.filter(|a| candidates.all(|b| &b == a))
         };
         seen.insert(key, result.clone());
         result
