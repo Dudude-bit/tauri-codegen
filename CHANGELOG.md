@@ -4,6 +4,43 @@ All notable changes to `tauri-ts-generator` are listed here. Format
 loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [SemVer](https://semver.org/).
 
+## 2.2.0 — 2026-12-15
+
+### Added
+
+- Generate string bindings for Jiff 1.x timestamps, zoned datetimes and
+  civil types ([#6](https://github.com/Dudude-bit/tauri-codegen/pull/6),
+  thanks @maxpolun). The standard numeric timestamp adapters also work.
+- Support Tauri command renames, aliased attributes, generic defaults,
+  recursive `Self`, fixed-array elements and channel payloads behind aliases.
+- Respect Serde struct tags, `rename_all_fields`, variant-level renaming,
+  skipped variants and untagged fallback variants.
+
+### Changed
+
+- Parse each source file once and resolve reachable declarations in their
+  defining modules. Distinct explicit imports can disambiguate same-named models.
+- Stage generated files before replacing them and leave unchanged files alone.
+  Syntax errors, failed requested macro expansion, ambiguous bindings, duplicate
+  TypeScript names and unsafe destinations now stop generation.
+- Represent unresolved types as `unknown` and report their origins. Previously
+  these references could produce undefined TypeScript names.
+- The companion `tauri-ts-generator-derive` 0.1.1 keeps the same `TS` macro
+  and no longer has any dependencies.
+
+### Fixed
+
+- Match Serde's treatment of acronyms, raw identifiers, quoted keys, nested
+  results, unit values, sparse enum maps and nullable defaulted properties.
+  `std::time::Duration` generates an object with `secs` and `nanos`.
+- Preserve module identity, invoke names and argument casing in unformatted
+  Tauri macro expansion. Generated clients handle reserved identifiers,
+  nested channels and imports across directories.
+
+Regenerate both files together when upgrading. Check any code that relied on
+the previous spelling of acronym variants, numeric standard durations or
+an optional field never being `null`.
+
 ## 2.1.0 — 2026-06-11
 
 ### Added

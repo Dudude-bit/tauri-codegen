@@ -1,19 +1,30 @@
 # tauri-ts-generator-derive
 
-Proc-macro companion to [`tauri-ts-generator`](https://crates.io/crates/tauri-ts-generator).
-Registers the `#[ts(...)]` attribute namespace so structs annotated with
-`#[derive(TS)]` can carry codegen hints like:
+The `TS` derive registers `#[ts(...)]` attributes for
+[`tauri-ts-generator`](https://crates.io/crates/tauri-ts-generator).
+It emits no code and leaves Serde serialization unchanged.
+
+Use the companion crate directly if the generator runs as a CLI or a build
+dependency and your application only needs the field attributes.
+
+```toml
+[dependencies]
+tauri-ts-generator-derive = "0.1.1"
+```
 
 ```rust
-use tauri_ts_generator::TS;
+use tauri_ts_generator_derive::TS;
 
-#[derive(serde::Serialize, TS)]
+#[derive(TS)]
 pub struct Config {
     #[ts(optional)]
     pub volume: Option<f32>,
 }
 ```
 
-You don't depend on this crate directly — add `tauri-ts-generator` and
-re-export `TS` from there. See the main crate's README for the full usage
-guide and configuration reference.
+The resulting binding is `volume?: number`. To omit the key when serializing
+`None`, also derive `serde::Serialize` and add
+`#[serde(skip_serializing_if = "Option::is_none")]` on the field.
+
+If your application already depends on the main library, use its
+`tauri_ts_generator::TS` re-export.

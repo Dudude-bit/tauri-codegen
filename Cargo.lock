@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-ts-generator"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -385,12 +385,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-ts-generator-derive"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
+version = "0.1.1"
 
 [[package]]
 name = "tempfile"

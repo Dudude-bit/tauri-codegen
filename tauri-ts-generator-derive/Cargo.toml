@@ -1,6 +1,6 @@
 [package]
 name = "tauri-ts-generator-derive"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.80"
 description = "Derive macro for tauri-ts-generator to enable #[ts(...)] attributes"
@@ -13,8 +13,3 @@ categories = ["development-tools", "rust-patterns"]
 
 [lib]
 proc-macro = true
-
-[dependencies]
-syn = { version = "2.0", features = ["full"] }
-quote = "1.0"
-proc-macro2 = "1.0"
