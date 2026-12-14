@@ -264,6 +264,45 @@ fn jiff_and_local_aliases_respect_the_command_module() {
 }
 
 #[test]
+fn jiff_alias_shadowed_by_a_qualified_and_generic_import() {
+    let project = Project::with_source(
+        r#"
+        use jiff::Timestamp as Instant;
+        use jiff::ZonedDateTime as Dto;
+        mod models {
+            pub struct Stamp { pub seconds: i64 }
+            pub struct Page<T> { pub item: T }
+        }
+        mod commands {
+            use crate::models::{Stamp as Instant, Page as Dto};
+            #[tauri::command]
+            fn latest(at: self::Instant) -> Dto<u64> { todo!() }
+        }
+    "#,
+    );
+    run_generate_ok(&project);
+    let types = std::fs::read_to_string(&project.types_out).unwrap();
+    assert!(types.contains("export type Instant = Stamp;"), "{types}");
+    assert!(types.contains("export type Dto<T> = Page<T>;"), "{types}");
+}
+
+#[test]
+fn local_timestamp_reached_only_via_inline_parent() {
+    let project = Project::with_source(
+        r#"
+        pub struct Timestamp { pub seconds: i64 }
+        mod commands {
+            #[tauri::command]
+            fn local() -> super::Timestamp { todo!() }
+        }
+    "#,
+    );
+    run_generate_ok(&project);
+    let types = std::fs::read_to_string(&project.types_out).unwrap();
+    assert!(types.contains("export interface Timestamp"), "{types}");
+}
+
+#[test]
 fn crate_qualified_path_in_command_signature() {
     let project = Project::with_source(
         r#"

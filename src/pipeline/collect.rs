@@ -331,15 +331,23 @@ impl<'a> CollectState<'a> {
                                 .find(|e| e.name == original_name)
                                 .map(|e| e.generics.clone())
                         })
+                        .or_else(|| {
+                            parsed
+                                .aliases
+                                .iter()
+                                .find(|a| a.name == original_name)
+                                .map(|a| a.generics.clone())
+                        })
                 })
                 .unwrap_or_default();
 
+            let args = generics.iter().cloned().map(RustType::Generic).collect();
             self.aliases.push(RustTypeAlias {
                 name: alias_name,
                 generics,
                 target: RustType::Custom {
                     name: original_name,
-                    args: Vec::new(),
+                    args,
                 },
                 source_file,
             });

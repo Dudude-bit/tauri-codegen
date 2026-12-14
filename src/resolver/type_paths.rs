@@ -139,21 +139,21 @@ impl TypeScope<'_> {
     }
 
     pub(crate) fn reference(&self, path: &syn::Path, resolved: &str) -> String {
-        if let Some(ident) = path.get_ident() {
-            let name = ident.to_string();
-            if !self.resolver.files.is_empty()
-                && resolved.starts_with("crate::")
-                && crate::utils::simple_name(resolved) != name
-            {
-                return format!("{}::{name}", self.module);
-            }
-            return name;
+        let parts: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if self.resolver.files.is_empty() || !resolved.starts_with("crate::") {
+            return parts.join("::");
         }
-        path.segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect::<Vec<_>>()
-            .join("::")
+        // Keep the public alias but qualify it in the scope that defines it.
+        let Some((name, prefix)) = parts.split_last() else {
+            return String::new();
+        };
+        if crate::utils::simple_name(resolved) == name {
+            return resolved.to_owned();
+        }
+        let module = self
+            .resolver
+            .resolve_path_in(&self.module, prefix, &mut HashMap::new());
+        format!("{}::{name}", module.as_deref().unwrap_or(&self.module))
     }
 
     pub(crate) fn resolve(&self, path: &syn::Path) -> Option<String> {
