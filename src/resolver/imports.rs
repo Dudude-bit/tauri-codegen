@@ -3,6 +3,7 @@
 //! module paths, and tracking cargo-expand-only types.
 
 use crate::parser::{type_parser::visit_definitions, ParseOptions};
+use crate::utils::rust_name;
 use anyhow::Result;
 use std::path::Path;
 use syn::{Item, UseTree};
@@ -37,24 +38,58 @@ impl ModuleResolver {
 
     pub(crate) fn index_definitions(&mut self, path: &Path, items: &[Item]) {
         let mut definitions = std::mem::take(&mut self.definitions);
+        let mut details = std::mem::take(&mut self.details);
         visit_definitions(
             items,
             path,
             ParseOptions::SOURCE_ALL,
             self,
-            |module, def| {
+            |module, def, info| {
                 let key = format!("{module}::{}", def.name());
-                definitions
-                    .entry(def.name().to_owned())
-                    .or_default()
-                    .push((key, def));
+                let values = definitions.entry(def.name().to_owned()).or_default();
+                if path == Path::new("<cargo-expand>")
+                    && values.iter().any(|(item, _)| *item == key)
+                {
+                    return;
+                }
+                details.insert(key.clone(), info);
+                values.push((key, def));
             },
         );
         self.definitions = definitions;
+        self.details = details;
+    }
+
+    // Resolve generated items in their own modules, while source declarations
+    // retain their original serde attributes and file locations.
+    pub(crate) fn merge_expanded_scopes(&mut self, items: &[Item]) {
+        let expanded = Self::for_items(items);
+        for (module, (_, scope)) in expanded.scopes {
+            let (_, dest) = self
+                .scopes
+                .entry(module)
+                .or_insert_with(|| ("<cargo-expand>".into(), FileScope::default()));
+            dest.local_types.extend(scope.local_types);
+            for (key, import) in scope.imports {
+                dest.imports.entry(key).or_insert(import);
+            }
+            for glob in scope.wildcard_imports {
+                if !dest.wildcard_imports.contains(&glob) {
+                    dest.wildcard_imports.push(glob);
+                }
+            }
+        }
     }
 
     pub(crate) fn index_file(&mut self, path: &Path, items: &[Item], base_path: &Path) {
         if let Some(previous) = self.files.remove(path) {
+            self.duplicate_imports.retain(|key| {
+                !key.rsplit_once("::").is_some_and(|(module, _)| {
+                    self.scopes
+                        .get(module)
+                        .is_some_and(|(source, _)| source == path)
+                })
+            });
             self.scopes.retain(|_, (source, _)| source != path);
             for name in previous.local_types.keys() {
                 if let Some(files) = self.type_definitions.get_mut(name) {
@@ -64,7 +99,14 @@ impl ModuleResolver {
                     }
                 }
                 if let Some(definitions) = self.definitions.get_mut(name) {
-                    definitions.retain(|(_, def)| def.source() != path);
+                    definitions.retain(|(key, def)| {
+                        if def.source() == path {
+                            self.details.remove(key);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     if definitions.is_empty() {
                         self.definitions.remove(name);
                     }
@@ -101,27 +143,39 @@ impl ModuleResolver {
                     if u.leading_colon.is_some() {
                         prefix.push(String::new());
                     }
-                    Self::parse_use_tree(&u.tree, &mut scope, &mut prefix);
+                    Self::parse_use_tree(&u.tree, &mut prefix, &mut |name, path| {
+                        if let Some(name) = name {
+                            let import = ImportedType { path };
+                            if let Some(previous) = scope.imports.get(&name) {
+                                if previous.path != import.path {
+                                    self.duplicate_imports.insert(format!("{module}::{name}"));
+                                }
+                            }
+                            scope.imports.insert(name, import);
+                        } else {
+                            scope.wildcard_imports.push(path);
+                        }
+                    });
                 }
                 Item::Struct(s) => {
                     scope
                         .local_types
-                        .insert(s.ident.to_string(), TypeKind::Struct);
+                        .insert(rust_name(&s.ident), TypeKind::Struct);
                 }
                 Item::Enum(e) => {
                     scope
                         .local_types
-                        .insert(e.ident.to_string(), TypeKind::Enum);
+                        .insert(rust_name(&e.ident), TypeKind::Enum);
                 }
                 Item::Type(t) => {
-                    let name = t.ident.to_string();
+                    let name = rust_name(&t.ident);
                     scope.local_types.insert(name.clone(), TypeKind::Struct);
                     if let Some(base_type) = extract_base_type_name(&t.ty) {
                         scope.type_aliases.insert(name, base_type);
                     }
                 }
                 Item::Mod(m) => {
-                    let child = format!("{module}::{}", m.ident);
+                    let child = format!("{module}::{}", rust_name(&m.ident));
                     if let Some((_, items)) = &m.content {
                         self.index_module(&child, items, path, file);
                     } else {
@@ -148,38 +202,33 @@ impl ModuleResolver {
         }
     }
 
-    /// Parse use tree recursively
-    fn parse_use_tree(tree: &UseTree, scope: &mut FileScope, prefix: &mut Vec<String>) {
+    fn parse_use_tree(
+        tree: &UseTree,
+        prefix: &mut Vec<String>,
+        register: &mut impl FnMut(Option<String>, Vec<String>),
+    ) {
         match tree {
             UseTree::Path(path) => {
-                prefix.push(path.ident.to_string());
-                Self::parse_use_tree(&path.tree, scope, prefix);
+                prefix.push(rust_name(&path.ident));
+                Self::parse_use_tree(&path.tree, prefix, register);
                 prefix.pop();
             }
-            UseTree::Name(name) => {
+            UseTree::Name(_) | UseTree::Rename(_) => {
+                let (ident, alias) = match tree {
+                    UseTree::Name(name) => (&name.ident, None),
+                    UseTree::Rename(rename) => (&rename.ident, Some(rust_name(&rename.rename))),
+                    _ => unreachable!(),
+                };
                 let mut path = prefix.clone();
-                if name.ident != "self" || path.is_empty() {
-                    path.push(name.ident.to_string());
+                if ident != "self" || path.is_empty() {
+                    path.push(rust_name(ident));
                 }
-                scope
-                    .imports
-                    .insert(path.last().unwrap().clone(), ImportedType { path });
+                register(alias.or_else(|| path.last().cloned()), path);
             }
-            UseTree::Rename(rename) => {
-                let mut path = prefix.clone();
-                if rename.ident != "self" || path.is_empty() {
-                    path.push(rename.ident.to_string());
-                }
-                scope
-                    .imports
-                    .insert(rename.rename.to_string(), ImportedType { path });
-            }
-            UseTree::Glob(_) => {
-                scope.wildcard_imports.push(prefix.clone());
-            }
+            UseTree::Glob(_) => register(None, prefix.clone()),
             UseTree::Group(group) => {
                 for item in &group.items {
-                    Self::parse_use_tree(item, scope, prefix);
+                    Self::parse_use_tree(item, prefix, register);
                 }
             }
         }

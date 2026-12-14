@@ -28,7 +28,7 @@ pub(super) fn parse_in_scope(
             let Some(segment) = ty.path.segments.last() else {
                 return RustType::Unknown("unknown path".into());
             };
-            let ident = segment.ident.to_string();
+            let ident = crate::utils::rust_name(&segment.ident);
             if ty.path.get_ident().is_some() && generic_params.contains(&ident) {
                 return RustType::Generic(ident);
             }

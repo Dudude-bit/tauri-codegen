@@ -65,7 +65,7 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
         }
 
         RustType::Custom { name, args } => {
-            if ctx.strict && !ctx.is_custom_type(crate::utils::simple_name(name)) {
+            if ctx.strict && !ctx.resolved(name) {
                 return "unknown".into();
             }
             let base = render_custom_name(name, ctx);

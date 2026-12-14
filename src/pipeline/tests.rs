@@ -408,7 +408,7 @@ fn parse_files_picks_up_macro_generated_commands_from_expanded_code() {
     config.input.source_dir = src_dir.clone();
 
     let pipeline = Pipeline::new(false);
-    let (commands, _resolver, _expanded_types) = pipeline
+    let (commands, _resolver) = pipeline
         .parse_files(&[raw_path], &config, Some(expanded_code))
         .expect("parse_files should succeed");
 
@@ -464,7 +464,7 @@ fn parse_files_keeps_source_path_when_command_exists_in_both() {
     config.input.source_dir = src_dir.clone();
 
     let pipeline = Pipeline::new(false);
-    let (commands, _resolver, _expanded_types) = pipeline
+    let (commands, _resolver) = pipeline
         .parse_files(
             std::slice::from_ref(&raw_path),
             &config,

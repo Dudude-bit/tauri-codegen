@@ -82,7 +82,7 @@ fn collect_used_types(commands: &[TauriCommand], ctx: &GeneratorContext) -> Hash
     for ty in commands.iter().flat_map(TauriCommand::types) {
         crate::models::walk_custom_type_names(ty, &mut |name| {
             let simple = simple_name(name);
-            if ctx.is_custom_type(simple) {
+            if ctx.resolved(name) {
                 types.insert(ctx.format_type_name(simple));
             }
         });

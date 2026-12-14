@@ -15,6 +15,7 @@ mod helpers;
 mod basic;
 mod channels;
 mod errors;
+mod identity;
 mod init;
 mod modules;
 mod output;

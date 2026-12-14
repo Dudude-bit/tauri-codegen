@@ -85,11 +85,19 @@ impl Attrs {
         }
     }
 
-    pub fn field_type(&self, ty: RustType, container_default: bool) -> (RustType, bool) {
+    pub fn field_type(
+        &self,
+        ty: RustType,
+        container_default: bool,
+        field: &str,
+        warnings: &mut Vec<String>,
+    ) -> (RustType, bool) {
         let ty = self.wire_type(ty);
         let option = matches!(&ty, RustType::Option(_));
         if self.optional && !option {
-            crate::diagnostics::warn("#[ts(optional)] is only valid on Option<T> fields, ignoring");
+            warnings.push(format!(
+                "field '{field}': #[ts(optional)] is only valid on Option<T> fields, ignoring"
+            ));
         }
         let omit_none = self
             .skip_if

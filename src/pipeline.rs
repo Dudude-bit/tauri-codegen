@@ -5,6 +5,7 @@
 pub mod collect;
 
 use anyhow::{Context, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -18,11 +19,7 @@ use crate::generator::{
 };
 use crate::known_types;
 use crate::models::{RustType, TauriCommand};
-use crate::parser::{
-    command_parser::{commands_in_scope, retain_bindings},
-    type_parser::types_in_scope,
-    ParseOptions, ParsedTypes,
-};
+use crate::parser::command_parser::{commands_in_scope, retain_bindings};
 use crate::resolver::ModuleResolver;
 use crate::scanner::Scanner;
 
@@ -72,7 +69,7 @@ impl Pipeline {
         };
 
         // Step 2: Parse all files and build resolver
-        let (mut commands, resolver, expanded_types) =
+        let (mut commands, resolver) =
             self.parse_files(&rust_files, config, expanded_code.as_deref())?;
 
         // Step 2.5: Filter out Tauri special types (State, Window, etc.) including aliases
@@ -85,17 +82,15 @@ impl Pipeline {
         self.check_duplicate_command_names(&commands)?;
 
         // Step 3: Collect and resolve types used in commands
-        let type_collection = collect::collect_reachable_types(
-            &commands,
-            &resolver,
-            expanded_types.as_ref(),
-            &self.diag,
-        );
+        let collect::Collected {
+            models: type_collection,
+            info,
+        } = collect::collect_models(&commands, &resolver, None, &self.diag);
 
         // Step 4: Check for conflicts
         if !type_collection.conflicts.is_empty() {
             self.diag.error("Type name conflicts detected:");
-            for (type_name, files) in &type_collection.conflicts {
+            for (type_name, files) in type_collection.conflicts.iter().collect::<BTreeMap<_, _>>() {
                 self.diag.error(format!(
                     "  Type '{}' is used from multiple sources:",
                     type_name
@@ -116,7 +111,11 @@ impl Pipeline {
                 "{} type(s) could not be resolved and will not be generated:",
                 type_collection.unresolved.len()
             ));
-            for (type_name, used_in) in &type_collection.unresolved {
+            for (type_name, used_in) in type_collection
+                .unresolved
+                .iter()
+                .collect::<BTreeMap<_, _>>()
+            {
                 self.diag.warn(format!(
                     "  - '{}' (used in {})",
                     type_name,
@@ -146,7 +145,7 @@ impl Pipeline {
         ));
 
         // Step 6: Generate TypeScript files
-        self.generate_output(config, &commands, &type_collection, &rust_files)?;
+        self.generate_output(config, &commands, &type_collection, &rust_files, info)?;
 
         self.diag.info("Done!");
 
@@ -168,7 +167,7 @@ impl Pipeline {
         rust_files: &[PathBuf],
         config: &Config,
         expanded_code: Option<&str>,
-    ) -> Result<(Vec<TauriCommand>, ModuleResolver, Option<ParsedTypes>)> {
+    ) -> Result<(Vec<TauriCommand>, ModuleResolver)> {
         let mut resolver = ModuleResolver::new();
         let mut sources = Vec::new();
         let mut files: Vec<_> = rust_files.iter().collect();
@@ -188,43 +187,47 @@ impl Pipeline {
                 .with_context(|| format!("Failed to read file: {}", path.display()))?;
             let mut syntax = syn::parse_file(&source)
                 .with_context(|| format!("Failed to parse Rust source: {}", path.display()))?;
-            resolver.index_file(path, &syntax.items, &config.input.source_dir);
+            let base = if expanded_code.is_some() && rust_files.len() == 1 {
+                path.as_path()
+            } else {
+                &config.input.source_dir
+            };
+            resolver.index_file(path, &syntax.items, base);
             retain_bindings(&mut syntax.items);
             if !syntax.items.is_empty() {
                 sources.push((path, syntax.items));
             }
         }
 
+        let expanded = expanded_code
+            .map(syn::parse_file)
+            .transpose()
+            .context("Failed to parse cargo expand output")?;
+        if let Some(syntax) = &expanded {
+            resolver.merge_expanded_scopes(&syntax.items);
+        }
+
         let mut commands = Vec::new();
+        let mut source_names = HashSet::new();
         for (path, items) in sources {
             resolver.index_definitions(path, &items);
-            commands.extend(commands_in_scope(&items, path, &resolver, false));
+            for (key, command) in commands_in_scope(&items, path, &resolver, false) {
+                if expanded.is_some() {
+                    source_names.insert(key);
+                }
+                commands.push(command);
+            }
         }
-
-        let Some(code) = expanded_code else {
-            return Ok((commands, resolver, None));
-        };
-        let path = std::path::Path::new("<cargo-expand>");
-        let syntax = syn::parse_file(code).context("Failed to parse cargo expand output")?;
-        let expanded = ModuleResolver::for_items(&syntax.items);
-        let parsed = types_in_scope(&syntax.items, path, ParseOptions::EXPANDED_ALL, &expanded);
-        let known: std::collections::HashSet<_> = commands.iter().map(|c| c.name.clone()).collect();
-        commands.extend(
-            commands_in_scope(&syntax.items, path, &expanded, true)
-                .into_iter()
-                .filter(|c| !known.contains(&c.name)),
-        );
-
-        for name in parsed
-            .structs
-            .iter()
-            .map(|s| &s.name)
-            .chain(parsed.enums.iter().map(|e| &e.name))
-            .chain(parsed.aliases.iter().map(|a| &a.name))
-        {
-            resolver.register_expanded_type_if_missing(name, path);
+        if let Some(syntax) = expanded {
+            let path = std::path::Path::new("<cargo-expand>");
+            resolver.index_definitions(path, &syntax.items);
+            for (key, command) in commands_in_scope(&syntax.items, path, &resolver, true) {
+                if !source_names.contains(&key) {
+                    commands.push(command);
+                }
+            }
         }
-        Ok((commands, resolver, Some(parsed)))
+        Ok((commands, resolver))
     }
 
     /// Step 6: Generate TypeScript output files
@@ -234,6 +237,7 @@ impl Pipeline {
         commands: &[TauriCommand],
         models: &TypeCollectionResult,
         sources: &[PathBuf],
+        info: HashMap<String, crate::parser::type_parser::ModelInfo>,
     ) -> Result<()> {
         let TypeCollectionResult {
             structs,
@@ -241,13 +245,14 @@ impl Pipeline {
             aliases,
             ..
         } = models;
-        let ctx = GeneratorContext::for_pipeline(
+        let mut ctx = GeneratorContext::for_pipeline(
             config.naming.clone(),
             commands,
             structs,
             enums,
             aliases,
         )?;
+        ctx.set_resolution(info, models.unresolved.keys().cloned());
         let channel_aliases = collect_channel_type_aliases(commands, &ctx);
         ctx.validate_channel_aliases(&channel_aliases)?;
 
@@ -284,9 +289,7 @@ impl Pipeline {
         &self,
         commands: &[crate::models::TauriCommand],
     ) -> Result<()> {
-        use std::collections::HashMap;
-
-        let mut by_name: HashMap<&str, Vec<&std::path::Path>> = HashMap::new();
+        let mut by_name: BTreeMap<&str, Vec<&std::path::Path>> = BTreeMap::new();
         for cmd in commands {
             by_name
                 .entry(cmd.name.as_str())
@@ -348,5 +351,7 @@ impl Pipeline {
     }
 }
 
+#[cfg(test)]
+mod expansion_tests;
 #[cfg(test)]
 mod tests;

@@ -18,7 +18,7 @@ use crate::utils::simple_name;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::parser::type_parser::Definition;
+use crate::parser::type_parser::{Definition, ModelInfo};
 use helpers::are_siblings;
 
 /// Maps alias names to their original type names
@@ -73,6 +73,8 @@ pub struct ImportedType {
 #[derive(Debug, Default)]
 pub struct ModuleResolver {
     definitions: HashMap<String, Vec<(String, Definition)>>,
+    duplicate_imports: HashSet<String>,
+    pub(crate) details: HashMap<String, ModelInfo>,
     scopes: HashMap<String, (PathBuf, FileScope)>,
     files: HashMap<PathBuf, FileScope>,
     type_definitions: HashMap<String, Vec<PathBuf>>,
@@ -124,9 +126,10 @@ impl ModuleResolver {
     ) -> Result<Option<Binding<'_>>, Vec<PathBuf>> {
         let scope = self.type_scope(from);
         let parts: Vec<_> = path.split("::").map(str::to_owned).collect();
-        let canonical = self
-            .canonical_name(path)
-            .or_else(|| self.resolve_path_in(&scope.module, &parts, &mut HashMap::new()));
+        let canonical = match self.canonical_name(path)? {
+            Some(found) => Some(found),
+            None => self.resolve_path_in(&scope.module, &parts, &mut HashMap::new())?,
+        };
         let resolved = canonical.as_deref().unwrap_or(path);
         let name = simple_name(resolved);
         let Some(choices) = self.definitions.get(name) else {
@@ -151,6 +154,13 @@ impl ModuleResolver {
         }
         if let Some(found) = choices.iter().find(|(key, _)| key == resolved) {
             return Ok(Some(binding(found)));
+        }
+        if resolved.contains("::") {
+            let candidate = format!("crate::{resolved}");
+            return Ok(choices
+                .iter()
+                .find(|(key, _)| key == &candidate)
+                .map(binding));
         }
         if let [only] = choices.as_slice() {
             return Ok(Some(binding(only)));

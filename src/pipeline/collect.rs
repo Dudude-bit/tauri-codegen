@@ -8,7 +8,10 @@ use crate::diagnostics::Diagnostics;
 use crate::models::{
     walk_custom_type_names, RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand,
 };
-use crate::parser::{type_parser::Definition, ParsedTypes};
+use crate::parser::{
+    type_parser::{Definition, ModelInfo},
+    ParsedTypes,
+};
 use crate::resolver::ModuleResolver;
 use crate::utils::simple_name;
 
@@ -27,13 +30,27 @@ pub fn collect_reachable_types(
     expanded_types: Option<&ParsedTypes>,
     diag: &Diagnostics,
 ) -> TypeCollectionResult {
+    collect_models(commands, resolver, expanded_types, diag).models
+}
+
+pub(super) struct Collected {
+    pub models: TypeCollectionResult,
+    pub info: HashMap<String, ModelInfo>,
+}
+
+pub(super) fn collect_models(
+    commands: &[TauriCommand],
+    resolver: &ModuleResolver,
+    expanded_types: Option<&ParsedTypes>,
+    diag: &Diagnostics,
+) -> Collected {
     let mut graph = Graph {
         resolver,
         diag,
         expanded: expanded_types,
         result: TypeCollectionResult::default(),
         names: HashMap::new(),
-        reexports: BTreeMap::new(),
+        requested: HashMap::new(),
         pending: Vec::new(),
     };
     for cmd in commands {
@@ -50,8 +67,8 @@ struct Graph<'a> {
     expanded: Option<&'a ParsedTypes>,
     result: TypeCollectionResult,
     names: HashMap<String, (String, PathBuf)>,
-    reexports: BTreeMap<String, RustTypeAlias>,
-    pending: Vec<Definition>,
+    requested: HashMap<String, BTreeSet<String>>,
+    pending: Vec<(String, Definition)>,
 }
 
 impl Graph<'_> {
@@ -97,69 +114,103 @@ impl Graph<'_> {
             Ok(None) => {
                 self.result
                     .unresolved
-                    .entry(name.into())
+                    .entry(path.into())
                     .or_insert_with(|| from.into());
                 return;
             }
         };
-        let original = simple_name(binding.key);
-        let first_use = self.register(original, binding.key, binding.file);
-        let alias = original != name && self.register(name, binding.key, binding.file);
-        if !first_use && !alias {
+        if !self.register(name, binding.key, binding.file) {
             return;
         }
-        let expanded;
-        let def = if let Some(def) = binding.definition {
-            def
-        } else if let Some(def) = self.expanded.and_then(|p| p.definition(original)) {
-            expanded = def;
-            &expanded
+        let requests = self.requested.entry(binding.key.into()).or_default();
+        requests.insert(name.into());
+        if requests.len() > 1 {
+            return;
+        }
+        let def = binding
+            .definition
+            .cloned()
+            .or_else(|| self.expanded?.definition(simple_name(binding.key)));
+        if let Some(def) = def {
+            self.pending.push((binding.key.into(), def));
         } else {
-            self.result.unresolved.insert(name.into(), from.into());
-            return;
-        };
-        if alias {
-            let generics = def.generics().to_vec();
-            let args = generics.iter().cloned().map(RustType::Generic).collect();
-            self.reexports.insert(
-                name.into(),
-                RustTypeAlias {
-                    name: name.into(),
-                    generics,
-                    target: RustType::Custom {
-                        name: original.into(),
-                        args,
-                    },
-                    source_file: binding.file.into(),
-                },
-            );
-        }
-        if first_use {
-            self.pending.push(def.clone());
+            self.result.unresolved.insert(path.into(), from.into());
         }
     }
 
-    fn finish(mut self) -> TypeCollectionResult {
-        while let Some(def) = self.pending.pop() {
-            match def {
+    fn finish(mut self) -> Collected {
+        let mut declarations = Vec::new();
+        let mut counts = HashMap::<String, usize>::new();
+        while let Some((key, def)) = self.pending.pop() {
+            match &def {
                 Definition::Struct(s) => {
                     for field in &s.fields {
                         self.visit(&field.ty, &s.source_file);
                     }
-                    self.result.structs.push(s);
                 }
-                Definition::Enum(e) => {
-                    e.visit_types(|ty| self.visit(ty, &e.source_file));
-                    self.result.enums.push(e);
+                Definition::Enum(e) => e.visit_types(|ty| self.visit(ty, &e.source_file)),
+                Definition::Alias(a) => self.visit(&a.target, &a.source_file),
+            }
+            *counts.entry(def.name().to_owned()).or_default() += 1;
+            declarations.push((key, def));
+        }
+
+        let mut info = HashMap::new();
+        let mut reexports = BTreeMap::new();
+        // Expose the original name when unique. If two structs are both
+        // called User, distinct explicit imports can name each declaration.
+        for (key, mut def) in declarations {
+            let names = &self.requested[&key];
+            let occupied = counts[def.name()] > 1
+                || self
+                    .names
+                    .get(def.name())
+                    .is_some_and(|(other, _)| *other != key);
+            if occupied && !names.contains(def.name()) {
+                def.rename(
+                    names
+                        .first()
+                        .expect("every reachable type has a name")
+                        .clone(),
+                );
+            }
+            if let Some(details) = self.resolver.details.get(&key) {
+                for msg in &details.warnings {
+                    self.diag.warn(format!(
+                        "{} ({}): {msg}",
+                        def.name(),
+                        def.source().display()
+                    ));
                 }
-                Definition::Alias(a) => {
-                    self.visit(&a.target, &a.source_file);
-                    self.result.aliases.push(a);
-                }
+                info.insert(def.name().to_owned(), details.clone());
+            }
+            for name in names.iter().filter(|n| n.as_str() != def.name()) {
+                let generics = def.generics().to_vec();
+                let args = generics.iter().cloned().map(RustType::Generic).collect();
+                reexports.insert(
+                    name.clone(),
+                    RustTypeAlias {
+                        name: name.clone(),
+                        generics,
+                        target: RustType::Custom {
+                            name: def.name().to_owned(),
+                            args,
+                        },
+                        source_file: def.source().into(),
+                    },
+                );
+            }
+            match def {
+                Definition::Struct(s) => self.result.structs.push(s),
+                Definition::Enum(e) => self.result.enums.push(e),
+                Definition::Alias(a) => self.result.aliases.push(a),
             }
         }
-        self.result.aliases.extend(self.reexports.into_values());
-        self.result
+        self.result.aliases.extend(reexports.into_values());
+        Collected {
+            models: self.result,
+            info,
+        }
     }
 }
 

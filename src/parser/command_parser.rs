@@ -13,12 +13,12 @@ use super::type_extractor::parse_in_scope;
 pub fn parse_commands(content: &str, source_file: &Path) -> Result<Vec<TauriCommand>> {
     let syntax = syn::parse_file(content)?;
     let resolver = ModuleResolver::for_items(&syntax.items);
-    Ok(commands_in_scope(
-        &syntax.items,
-        source_file,
-        &resolver,
-        false,
-    ))
+    Ok(
+        commands_in_scope(&syntax.items, source_file, &resolver, false)
+            .into_iter()
+            .map(|(_, cmd)| cmd)
+            .collect(),
+    )
 }
 
 /// Parse commands from `cargo expand` output. Tauri replaces the attribute
@@ -27,25 +27,25 @@ pub fn parse_commands(content: &str, source_file: &Path) -> Result<Vec<TauriComm
 pub fn parse_expanded_commands(content: &str, source_file: &Path) -> Result<Vec<TauriCommand>> {
     let syntax = syn::parse_file(content)?;
     let resolver = ModuleResolver::for_items(&syntax.items);
-    Ok(commands_in_scope(
-        &syntax.items,
-        source_file,
-        &resolver,
-        true,
-    ))
+    Ok(
+        commands_in_scope(&syntax.items, source_file, &resolver, true)
+            .into_iter()
+            .map(|(_, cmd)| cmd)
+            .collect(),
+    )
 }
 
 // Import resolution needs the full module index, but no function bodies.
 pub(crate) fn retain_bindings(items: &mut Vec<syn::Item>) {
     items.retain_mut(|item| match item {
         syn::Item::Struct(_) | syn::Item::Enum(_) | syn::Item::Type(_) => true,
-        syn::Item::Fn(f) if f.attrs.iter().any(is_tauri_command_attr) => {
+        syn::Item::Fn(f) if !f.attrs.is_empty() => {
             f.block.stmts = Vec::new();
             true
         }
         syn::Item::Impl(block) => {
             block.items.retain_mut(|item| match item {
-                syn::ImplItem::Fn(f) if f.attrs.iter().any(is_tauri_command_attr) => {
+                syn::ImplItem::Fn(f) if !f.attrs.is_empty() => {
                     f.block.stmts = Vec::new();
                     true
                 }
@@ -67,7 +67,7 @@ pub(crate) fn commands_in_scope(
     source_file: &Path,
     resolver: &ModuleResolver,
     expanded: bool,
-) -> Vec<TauriCommand> {
+) -> Vec<(String, TauriCommand)> {
     let mut commands = Vec::new();
     walk_for_commands(
         items,
@@ -84,7 +84,7 @@ fn walk_for_commands(
     expanded: bool,
     source_file: &Path,
     scope: &TypeScope<'_>,
-    out: &mut Vec<TauriCommand>,
+    out: &mut Vec<(String, TauriCommand)>,
 ) {
     let mut markers = std::collections::HashSet::new();
     let mut names = std::collections::HashMap::new();
@@ -108,7 +108,7 @@ fn walk_for_commands(
         }
     }
     let command = |sig: &syn::Signature, attrs: &[syn::Attribute]| {
-        let attr = attrs.iter().find(|attr| is_tauri_command_attr(attr));
+        let attr = attrs.iter().find(|attr| is_tauri_command_attr(attr, scope));
         if expanded {
             if !markers.contains(&sig.ident.to_string()) {
                 return None;
@@ -123,7 +123,7 @@ fn walk_for_commands(
         if let Some(name) = names.get(&cmd.name) {
             cmd.name.clone_from(name);
         }
-        Some(cmd)
+        Some((format!("{}::{}", scope.module, sig.ident), cmd))
     };
     for item in items {
         match item {
@@ -218,12 +218,13 @@ fn expanded_name(item: &syn::ItemMacro) -> Option<(String, String)> {
     Some((name.to_owned(), value))
 }
 
-fn is_tauri_command_attr(attr: &syn::Attribute) -> bool {
+fn is_tauri_command_attr(attr: &syn::Attribute, scope: &TypeScope<'_>) -> bool {
     let path = attr.path();
     path.is_ident("command")
-        || (path.segments.len() == 2
-            && (path.segments[0].ident == "tauri" || path.segments[0].ident == "tauri_macros")
-            && path.segments[1].ident == "command")
+        || matches!(
+            scope.resolve(path).as_deref(),
+            Some("tauri::command" | "tauri_macros::command")
+        )
 }
 
 /// Parse a function signature into a TauriCommand

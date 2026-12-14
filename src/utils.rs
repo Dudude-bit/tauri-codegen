@@ -28,6 +28,11 @@ pub fn to_screaming_kebab_case(s: &str) -> String {
     s.to_shouty_kebab_case()
 }
 
+pub(crate) fn rust_name(name: &syn::Ident) -> String {
+    use syn::ext::IdentExt;
+    name.unraw().to_string()
+}
+
 pub fn simple_name(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
