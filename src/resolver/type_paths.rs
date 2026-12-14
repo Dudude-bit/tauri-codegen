@@ -208,8 +208,12 @@ impl TypeScope<'_> {
         if self.resolver.files.is_empty() {
             return parts.join("::");
         }
-        if path.leading_colon.is_some() {
-            return format!("::{resolved}");
+        // A qualified path left outside crate:: was resolved in the
+        // originating module. A later root lookup must not rebind it.
+        if path.leading_colon.is_some()
+            || (resolved.contains("::") && !resolved.starts_with("crate::"))
+        {
+            return format!("::{}", resolved.trim_start_matches("::"));
         }
         if !resolved.contains("::")
             && self

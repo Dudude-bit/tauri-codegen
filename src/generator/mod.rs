@@ -13,6 +13,14 @@ use std::collections::{HashMap, HashSet};
 use crate::config::NamingConfig;
 use crate::models::{RustType, RustTypeAlias};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Declaration {
+    Interface,
+    Enum,
+    Alias,
+    Unit,
+}
+
 /// Context for code generation.
 ///
 /// Fields are private so every mutation goes through `register_type` (the
@@ -20,8 +28,7 @@ use crate::models::{RustType, RustTypeAlias};
 /// Consumers read via the `format_*` / `is_custom_type` accessors.
 pub struct GeneratorContext {
     naming: NamingConfig,
-    custom_types: HashSet<String>,
-    enum_types: HashSet<String>,
+    custom_types: HashMap<String, Declaration>,
     exports: HashSet<String>,
     strict: bool,
     unresolved: HashSet<String>,
@@ -36,8 +43,7 @@ impl GeneratorContext {
     pub fn new(naming: NamingConfig) -> Self {
         Self {
             naming,
-            custom_types: HashSet::new(),
-            enum_types: HashSet::new(),
+            custom_types: HashMap::new(),
             exports: HashSet::new(),
             strict: false,
             unresolved: HashSet::new(),
@@ -51,7 +57,9 @@ impl GeneratorContext {
 
     /// Add a custom struct / alias type name to the context.
     pub fn register_type(&mut self, name: &str) {
-        self.custom_types.insert(name.to_string());
+        self.custom_types
+            .entry(name.into())
+            .or_insert(Declaration::Interface);
         self.exports.insert(self.format_type_name(name));
         while self.exports.contains(&self.channel_type) {
             self.channel_type.insert(0, '_');
@@ -62,12 +70,12 @@ impl GeneratorContext {
     /// type as well so the regular membership check continues to work.
     pub fn register_enum(&mut self, name: &str) {
         self.register_type(name);
-        self.enum_types.insert(name.to_string());
+        self.custom_types.insert(name.into(), Declaration::Enum);
     }
 
     /// Check if a type name is registered as a custom type.
     pub fn is_custom_type(&self, name: &str) -> bool {
-        self.custom_types.contains(name)
+        self.custom_types.contains_key(name)
     }
 
     /// Check if a type name is registered as an *enum* (as opposed to a
@@ -75,7 +83,7 @@ impl GeneratorContext {
     /// targeting an enum, where the resulting TypeScript intersection with
     /// a string-union reduces to `never`.
     pub fn is_enum(&self, name: &str) -> bool {
-        self.enum_types.contains(name)
+        self.custom_types.get(name) == Some(&Declaration::Enum)
     }
 
     /// Apply naming configuration to a type name.
@@ -97,6 +105,27 @@ impl GeneratorContext {
 
     fn resolved(&self, path: &str) -> bool {
         !self.unresolved.contains(path) && self.is_custom_type(crate::utils::simple_name(path))
+    }
+
+    fn unit(&self, ty: &RustType) -> bool {
+        match ty {
+            RustType::Unit => true,
+            RustType::Custom { name, .. } => {
+                self.custom_types.get(crate::utils::simple_name(name)) == Some(&Declaration::Unit)
+            }
+            _ => false,
+        }
+    }
+
+    fn references_alias(&self, ty: &RustType) -> bool {
+        let mut found = false;
+        crate::models::walk_custom_type_names(ty, &mut |path| {
+            found |= self
+                .custom_types
+                .get(crate::utils::simple_name(path))
+                .is_some_and(|kind| *kind != Declaration::Interface);
+        });
+        found
     }
 
     fn emits(&self, ty: &RustType) -> bool {

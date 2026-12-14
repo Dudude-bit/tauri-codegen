@@ -197,7 +197,7 @@ impl ModuleResolver {
                     .iter()
                     .filter(|(key, _)| key == path)
                     .map(|(_, def)| def.source().to_path_buf())
-                    .collect());
+                    .collect::<Vec<_>>());
             }
             Ok(first.map(binding))
         };
@@ -205,7 +205,7 @@ impl ModuleResolver {
             return Ok(Some(found));
         }
         if resolved.contains("::") {
-            return exact(&format!("crate::{resolved}"));
+            return Ok(None);
         }
         if let [only] = choices.as_slice() {
             return Ok(Some(binding(only)));

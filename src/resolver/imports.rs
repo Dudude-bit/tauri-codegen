@@ -17,20 +17,25 @@ fn access(vis: &syn::Visibility, module: &str) -> Access {
         syn::Visibility::Inherited => Access::Private,
         syn::Visibility::Restricted(vis) if vis.path.is_ident("crate") => Access::Public,
         syn::Visibility::Restricted(vis) if vis.path.is_ident("self") => Access::Private,
-        syn::Visibility::Restricted(vis) if vis.path.is_ident("super") => Access::Restricted(
-            module
-                .rsplit_once("::")
-                .map_or("crate", |(parent, _)| parent)
-                .into(),
-        ),
-        syn::Visibility::Restricted(vis) => Access::Restricted(
-            vis.path
-                .segments
-                .iter()
-                .map(|s| rust_name(&s.ident))
-                .collect::<Vec<_>>()
-                .join("::"),
-        ),
+        syn::Visibility::Restricted(vis) => {
+            let mut boundary = module.to_owned();
+            for segment in &vis.path.segments {
+                match rust_name(&segment.ident).as_str() {
+                    "self" => {}
+                    "crate" => boundary = "crate".into(),
+                    "super" => {
+                        if let Some((parent, _)) = boundary.rsplit_once("::") {
+                            boundary = parent.to_owned();
+                        }
+                    }
+                    name => {
+                        boundary.push_str("::");
+                        boundary.push_str(name);
+                    }
+                }
+            }
+            Access::Restricted(boundary)
+        }
     }
 }
 

@@ -46,34 +46,8 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
         }
 
         RustType::HashMap { key, value } => {
-            let key_ts = rust_to_typescript(key, ctx);
             let value_ts = rust_to_typescript(value, ctx);
-            let key_ts = match (key.as_ref(), key_ts.as_str()) {
-                (_, "number" | "string") => key_ts,
-                (_, "unknown") => "string".into(),
-                (RustType::Generic(_) | RustType::Custom { .. }, _) => {
-                    format!("{}<{key_ts}, string | number>", ctx.builtin("Extract"))
-                }
-                _ => "string".into(),
-            };
-            // Recursive aliases are legal through an index signature, but
-            // TypeScript rejects the same recursion through Record<K, V>.
-            if matches!(key_ts.as_str(), "string" | "number") {
-                let mut alias = false;
-                crate::models::walk_custom_type_names(value, &mut |path| {
-                    let name = crate::utils::simple_name(path);
-                    alias |= ctx.is_enum(name) || ctx.aliases.contains_key(name);
-                });
-                if alias {
-                    return format!("{{ [key: {key_ts}]: {value_ts} }}");
-                }
-            }
-            let record = format!("{}<{key_ts}, {value_ts}>", ctx.builtin("Record"));
-            if matches!(key.as_ref(), RustType::Custom { .. } | RustType::Generic(_)) {
-                format!("{}<{record}>", ctx.builtin("Partial"))
-            } else {
-                record
-            }
+            dictionary(Some(key), &value_ts, ctx.references_alias(value), ctx)
         }
 
         RustType::Tuple(types) => {
@@ -115,6 +89,44 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
             crate::diagnostics::warn(format!("Unknown type '{}', using 'unknown'", desc));
             "unknown".to_string()
         }
+    }
+}
+
+// TypeScript rejects recursive aliases through Record and Partial. An
+// inline index signature or mapped type keeps recursion behind an object.
+pub(super) fn dictionary(
+    key: Option<&RustType>,
+    value: &str,
+    inline: bool,
+    ctx: &GeneratorContext,
+) -> String {
+    let key_ts = key
+        .map(|k| rust_to_typescript(k, ctx))
+        .unwrap_or_else(|| "string".into());
+    let sparse =
+        key_ts != "unknown" && matches!(key, Some(RustType::Generic(_) | RustType::Custom { .. }));
+    let key_ts = if sparse {
+        format!("{}<{key_ts}, string | number>", ctx.builtin("Extract"))
+    } else if key_ts == "number" {
+        key_ts
+    } else {
+        "string".into()
+    };
+    match (inline, sparse) {
+        (true, true) => {
+            let mut param = "K".to_owned();
+            while ctx.exports.contains(&param) || ctx.generic_names.values().any(|p| *p == param) {
+                param.insert(0, '_');
+            }
+            format!("{{ [{param} in {key_ts}]?: {value} }}")
+        }
+        (true, false) => format!("{{ [key: {key_ts}]: {value} }}"),
+        (false, true) => format!(
+            "{}<{}<{key_ts}, {value}>>",
+            ctx.builtin("Partial"),
+            ctx.builtin("Record")
+        ),
+        (false, false) => format!("{}<{key_ts}, {value}>", ctx.builtin("Record")),
     }
 }
 

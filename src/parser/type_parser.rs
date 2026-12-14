@@ -124,6 +124,7 @@ impl Definition {
         &mut self,
         key: &str,
         renamed: &std::collections::HashMap<String, String>,
+        info: &mut ModelInfo,
     ) {
         use crate::models::RustType;
         let name = self.name().to_owned();
@@ -140,6 +141,9 @@ impl Definition {
                 }
             }
         };
+        for default in info.defaults.values_mut() {
+            default.rewrite(&mut bind);
+        }
         match self {
             Self::Struct(s) => s.fields.iter_mut().for_each(|f| f.ty.rewrite(&mut bind)),
             Self::Enum(e) => {
@@ -485,13 +489,16 @@ fn parse_enum(
                 Fields::Unnamed(unnamed) => {
                     let fields = parse_fields(&variant.fields, None, None, &params, scope, info);
                     let is_tuple = unnamed.unnamed.len() > 1;
-                    if is_tuple && (fields.len() == 1 || fields.iter().any(|f| f.use_optional)) {
+                    let conditional = is_tuple && fields.iter().any(|f| f.use_optional);
+                    if conditional {
                         info.tuple_options
                             .insert(index - 1, fields.iter().map(|f| f.use_optional).collect());
                     }
                     let types: Vec<_> = fields.into_iter().map(|f| f.ty).collect();
                     if unnamed.unnamed.len() == 1 && types.is_empty() {
                         VariantData::Unit
+                    } else if is_tuple && !conditional && types.len() == 1 {
+                        VariantData::Tuple(vec![crate::models::RustType::Tuple(types)])
                     } else {
                         VariantData::Tuple(types)
                     }

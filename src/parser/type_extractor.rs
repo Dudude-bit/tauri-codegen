@@ -29,6 +29,9 @@ pub(super) fn parse_in_scope(
             let Some(segment) = ty.path.segments.last() else {
                 return RustType::Unknown("unknown path".into());
             };
+            if ty.path.is_ident("Self") {
+                return RustType::custom("Self");
+            }
             let ident = crate::utils::rust_name(&segment.ident);
             if ty.path.get_ident().is_some() && generic_params.contains(&ident) {
                 return RustType::Generic(ident);
@@ -47,7 +50,7 @@ pub(super) fn parse_in_scope(
             if !crate::known_types::known_origin(resolved) {
                 return custom(args.collect());
             }
-            if resolved.starts_with("tauri::") && crate::known_types::is_tauri_special_type(name) {
+            if resolved.starts_with("tauri::") && crate::known_types::injected(resolved) {
                 return RustType::custom(resolved);
             }
             if matches!(resolved, "std::time::Duration" | "core::time::Duration") {

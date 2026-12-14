@@ -276,3 +276,52 @@ fn distinct_aliases_follow_the_same_model_inside_nested_fields() {
         "{commands}"
     );
 }
+
+#[test]
+fn lexical_resolution_applies_before_fallbacks_and_to_generic_defaults() {
+    let (types, commands, warnings) = outputs(
+        r#"
+        mod semver { pub struct Version { pub local: bool } }
+        mod api {
+            use semver::Version;
+            #[tauri::command] fn get() -> (Version, crate::semver::Version, tauri::Url) { todo!() }
+        }
+        mod parent {
+            mod child { pub(in super::super) struct User { pub id: u32 } }
+            use self::child::*;
+            #[tauri::command] fn load() -> User { todo!() }
+        }
+        mod subtree {
+            use serde::*;
+            pub struct Node<T> { pub value: T, pub next: Option<Box<Self>> }
+            #[tauri::command] fn root() -> Node<String> { todo!() }
+        }
+    "#,
+    );
+    assert!(
+        commands.contains("Promise<[unknown, Version, string]>"),
+        "{commands}"
+    );
+    assert!(commands.contains("load(): Promise<User>"), "{commands}");
+    assert!(types.contains("next: Node<T> | null;"), "{types}");
+    assert!(
+        warnings.contains("semver::Version") && !warnings.contains("Self"),
+        "{warnings}"
+    );
+}
+
+#[test]
+fn the_selected_module_alias_is_used_inside_generic_defaults() {
+    let (types, _, warnings) = outputs(
+        r#"
+        mod old { pub struct User {pub a: u32} pub struct Payload<T=User> {pub own:T} }
+        mod new { pub struct User {pub b: String} pub struct Payload<T=User> {pub own:T} }
+        use old::{User as OldUser, Payload as OldPayload};
+        use new::{User as NewUser, Payload as NewPayload};
+        #[tauri::command] fn get(a: OldUser, b: NewUser) -> (OldPayload, NewPayload) {todo!()}
+    "#,
+    );
+    assert!(warnings.is_empty(), "{warnings}");
+    assert!(types.contains("OldPayload<T = OldUser>"), "{types}");
+    assert!(types.contains("NewPayload<T = NewUser>"), "{types}");
+}

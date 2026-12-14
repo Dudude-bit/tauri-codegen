@@ -207,27 +207,23 @@ impl Graph<'_> {
         let mut reexports = BTreeMap::new();
         for (key, mut def) in declarations {
             let names = &self.requested[&key];
-            def.bind_references(&key, &renamed);
-            if let Some(details) = self.resolver.details.get(&key) {
-                for msg in &details.warnings {
-                    self.diag.warn(format!(
-                        "{} ({}): {msg}",
-                        def.name(),
-                        def.source().display()
-                    ));
-                }
-                info.insert(def.name().to_owned(), details.clone());
+            let mut details = self.resolver.details.get(&key).cloned().unwrap_or_default();
+            def.bind_references(&key, &renamed, &mut details);
+            for msg in &details.warnings {
+                self.diag.warn(format!(
+                    "{} ({}): {msg}",
+                    def.name(),
+                    def.source().display()
+                ));
             }
             for name in names.iter().filter(|n| n.as_str() != def.name()) {
-                if let Some(details) = self.resolver.details.get(&key) {
-                    info.insert(
-                        name.clone(),
-                        ModelInfo {
-                            defaults: details.defaults.clone(),
-                            ..ModelInfo::default()
-                        },
-                    );
-                }
+                info.insert(
+                    name.clone(),
+                    ModelInfo {
+                        defaults: details.defaults.clone(),
+                        ..ModelInfo::default()
+                    },
+                );
                 let generics = def.generics().to_vec();
                 let args = generics.iter().cloned().map(RustType::Generic).collect();
                 reexports.insert(
@@ -243,6 +239,7 @@ impl Graph<'_> {
                     },
                 );
             }
+            info.insert(def.name().to_owned(), details);
             match def {
                 Definition::Struct(s) => self.result.structs.push(s),
                 Definition::Enum(e) => self.result.enums.push(e),

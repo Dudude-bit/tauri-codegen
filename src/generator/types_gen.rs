@@ -5,7 +5,7 @@ use crate::models::{
 
 use super::{
     names::{literal, property},
-    type_mapper::rust_to_typescript,
+    type_mapper::{dictionary, rust_to_typescript},
     GeneratorContext, HEADER,
 };
 
@@ -94,13 +94,13 @@ fn element(ty: &RustType, optional: bool, ctx: &GeneratorContext) -> (String, bo
     (rust_to_typescript(ty, ctx), optional)
 }
 
-fn string_map(ty: &RustType, ctx: &GeneratorContext) -> Option<String> {
+fn string_map<'a>(ty: &'a RustType, ctx: &GeneratorContext) -> Option<&'a RustType> {
     let RustType::HashMap { key, value } = ty else {
         return None;
     };
     let resolved = ctx.expand_alias(key);
     let key = resolved.as_ref().unwrap_or(key);
-    (rust_to_typescript(key, ctx) == "string").then(|| rust_to_typescript(value, ctx))
+    (rust_to_typescript(key, ctx) == "string").then_some(value.as_ref())
 }
 
 fn object(
@@ -115,9 +115,11 @@ fn object(
         fixed.push("string".to_owned());
     }
     let mut maps = Vec::new();
+    let mut inline = false;
     let mut parts = Vec::new();
     for field in fields {
         if !field.is_flatten {
+            inline |= ctx.references_alias(&field.ty);
             let (value, optional) = element(&field.ty, field.use_optional, ctx);
             let marker = if optional { "?" } else { "" };
             props.push(format!("{}{marker}: {value}", property(&field.name)));
@@ -135,9 +137,11 @@ fn object(
         let inner = ctx.expand_alias(ty);
         let ty = inner.as_ref().unwrap_or(ty);
         if let Some(value) = string_map(ty, ctx) {
-            maps.push(value);
+            inline |= ctx.references_alias(value);
+            maps.push(rust_to_typescript(value, ctx));
             continue;
         }
+        inline |= ctx.references_alias(ty);
         if let RustType::Custom { name, .. } = ty {
             let simple = crate::utils::simple_name(name);
             if ctx.is_enum(simple) {
@@ -165,11 +169,7 @@ fn object(
                 maps.push(member);
             }
         }
-        parts.push(format!(
-            "{}<string, {}>",
-            ctx.builtin("Record"),
-            maps.join(" | ")
-        ));
+        parts.push(dictionary(None, &maps.join(" | "), inline, ctx));
     }
     if !props.is_empty() || parts.is_empty() {
         let body = if multiline {
@@ -267,13 +267,12 @@ fn generate_variant(
             VariantData::Tuple(types) if types.len() == 1 && options.is_none() => {
                 let expanded = ctx.expand_alias(&types[0]);
                 let ty = expanded.as_ref().unwrap_or(&types[0]);
-                if matches!(ty, RustType::Unit) {
+                if ctx.unit(ty) {
                     format!("{{ {tag} }}")
                 } else if let Some(item) = string_map(ty, ctx) {
-                    format!(
-                        "({{ {tag} }} & {}<string, {item} | {value}>)",
-                        ctx.builtin("Record")
-                    )
+                    let values = format!("{} | {value}", rust_to_typescript(item, ctx));
+                    let map = dictionary(None, &values, ctx.references_alias(item), ctx);
+                    format!("({{ {tag} }} & {map})")
                 } else {
                     let inner = rust_to_typescript(ty, ctx);
                     format!("({{ {tag} }} & {inner})")

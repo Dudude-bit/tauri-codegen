@@ -5,14 +5,14 @@ use anyhow::{ensure, Result};
 
 use crate::config::NamingConfig;
 use crate::models::{
-    EnumRepresentation, RustEnum, RustStruct, RustType, RustTypeAlias, StructField, TauriCommand,
-    VariantData,
+    EnumRepresentation, RustEnum, RustStruct, RustType, RustTypeAlias, StructField, StructShape,
+    TauriCommand, VariantData,
 };
 
 use super::{
     commands_gen::{argument_names, function_name},
     names::identifier,
-    GeneratorContext,
+    Declaration, GeneratorContext,
 };
 
 impl GeneratorContext {
@@ -31,6 +31,14 @@ impl GeneratorContext {
         ctx.strict = true;
         for s in structs {
             ctx.register_type(&s.name);
+            let declaration = match s.shape {
+                StructShape::Named if !s.fields.iter().any(|field| field.is_flatten) => {
+                    Declaration::Interface
+                }
+                StructShape::Unit => Declaration::Unit,
+                _ => Declaration::Alias,
+            };
+            ctx.custom_types.insert(s.name.clone(), declaration);
             let tag = ctx
                 .info
                 .get(&s.name)
@@ -65,10 +73,12 @@ impl GeneratorContext {
         }
         for alias in aliases {
             ctx.register_type(&alias.name);
+            ctx.custom_types
+                .insert(alias.name.clone(), Declaration::Alias);
             ctx.aliases.insert(alias.name.clone(), alias.clone());
         }
         let mut names = HashSet::new();
-        for ty in &ctx.custom_types {
+        for ty in ctx.custom_types.keys() {
             let name = ctx.format_type_name(ty);
             ensure!(identifier(&name), "Invalid TypeScript type name '{name}'");
             ensure!(

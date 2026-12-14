@@ -77,7 +77,9 @@ pub(crate) fn known_origin(path: &str) -> bool {
     };
     match origin {
         "std" | "core" | "alloc" => true,
-        "tauri" => injected(path) || matches!(path, "tauri::ipc::Channel" | "tauri::Result"),
+        "tauri" => {
+            injected(path) || matches!(path, "tauri::ipc::Channel" | "tauri::Result" | "tauri::Url")
+        }
         "jiff" => JIFF_STRING_TYPES.contains(&path),
         "anyhow" => path == "anyhow::Result",
         "chrono" | "time" | "uuid" | "url" | "rust_decimal" | "bigdecimal" => {

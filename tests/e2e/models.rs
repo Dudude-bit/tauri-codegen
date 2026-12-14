@@ -353,3 +353,48 @@ fn imports_are_limited_to_types_that_survive_rendering() {
     assert!(!commands.contains("invoke"), "{commands}");
     assert!(commands.contains("export {};"), "{commands}");
 }
+
+#[test]
+fn recursive_dictionary_shapes_work_in_newtypes_and_tagged_objects() {
+    let (types, _) = generate(
+        r#"
+        use std::collections::HashMap;
+        type Name = String;
+        enum Key { Foo, Bar }
+        struct Nested(HashMap<String, Nested>);
+        struct Bag { #[serde(flatten)] values: HashMap<Name, Bag> }
+        struct Flags(HashMap<Key, Flags>);
+        struct Unit;
+        #[serde(tag = "kind")] enum Event { Branch(HashMap<String, Event>), Empty(Unit) }
+        #[tauri::command] fn get() -> (Nested, Bag, Flags, Event) { todo!() }
+    "#,
+    );
+    for expected in [
+        "type Nested = { [key: string]: Nested };",
+        "type Bag = { [key: string]: Bag };",
+        "type Flags = { [K in Extract<Key, string | number>]?: Flags };",
+        r#"{ [key: string]: Event | "Branch" }"#,
+        r#"| { kind: "Empty" };"#,
+    ] {
+        assert!(types.contains(expected), "missing {expected} in {types}");
+    }
+}
+
+#[test]
+fn public_parser_retains_the_array_shape_of_a_reduced_tuple_variant() {
+    use tauri_ts_generator::{
+        config::NamingConfig,
+        generator::{types_gen::generate_types_file, GeneratorContext},
+        parser::{parse_types, ParseOptions},
+    };
+    let parsed = parse_types(
+        "#[derive(serde::Serialize)] enum E { Other(u32, #[serde(skip)] bool) }",
+        std::path::Path::new("model.rs"),
+        ParseOptions::SOURCE,
+    )
+    .unwrap();
+    let mut ctx = GeneratorContext::new(NamingConfig::default());
+    ctx.register_enum("E");
+    let types = generate_types_file(&[], &parsed.enums, &[], &ctx);
+    assert!(types.contains("{ Other: [number] }"), "{types}");
+}
