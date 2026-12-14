@@ -69,6 +69,8 @@ impl Config {
 
         config.validate()?;
         for dest in [&config.output.types_file, &config.output.commands_file] {
+            let dest = crate::output::prospective(dest)
+                .with_context(|| format!("Invalid output path {}", dest.display()))?;
             if dest.is_file() && same_file::is_same_file(path, dest)? {
                 anyhow::bail!(
                     "Output would replace the loaded configuration: {}",

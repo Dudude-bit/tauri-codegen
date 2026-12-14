@@ -195,3 +195,49 @@ fn imports_use_relative_paths_for_mixed_absolute_and_relative_inputs() {
         "{commands}"
     );
 }
+
+#[test]
+fn a_custom_config_is_protected_through_initially_missing_directories() {
+    let p = Project::with_source(COMMAND);
+    let config = p.root().join("codegen.cfg");
+    let original = fs::read_to_string(p.root().join(CONFIG))
+        .unwrap()
+        .replace("src/generated/types.ts", "missing/../codegen.cfg");
+    fs::write(&config, &original).unwrap();
+    let result = std::process::Command::new(crate::helpers::binary_path())
+        .current_dir(p.root())
+        .args(["generate", "--config", "codegen.cfg"])
+        .output()
+        .unwrap();
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("codegen.cfg"));
+    assert!(!p.commands_out.exists());
+}
+
+#[test]
+fn loading_a_config_rejects_a_future_alias_without_creating_the_directory() {
+    let p = Project::with_source(COMMAND);
+    let root = p.root();
+    let config = root.join("special.cfg");
+    let mut settings = Config::default_config();
+    settings.input.source_dir = root.join("src-tauri/src");
+    settings.output.types_file = root.join("new/../special.cfg");
+    settings.output.commands_file = p.commands_out.clone();
+    settings.save(&config).unwrap();
+    assert!(Config::load(&config).is_err());
+    assert!(!root.join("new").exists());
+}
+
+#[test]
+fn lockfile_guard_is_case_insensitive_on_all_filesystems() {
+    let p = Project::with_source(COMMAND);
+    fs::write(p.root().join("Cargo.lock"), "lockfile").unwrap();
+    configure(&p, "src/generated/types.ts", "cargo.lock");
+    run_generate_err(&p);
+    assert_eq!(
+        fs::read_to_string(p.root().join("Cargo.lock")).unwrap(),
+        "lockfile"
+    );
+    assert!(!p.commands_out.exists());
+}

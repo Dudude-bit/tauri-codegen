@@ -17,6 +17,23 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+// A missing directory can make "new/../settings" look absent during
+// config loading, then resolve to a real file after create_dir_all.
+pub(crate) fn prospective(path: &Path) -> io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for part in std::env::current_dir()?.join(path).components() {
+        if part == std::path::Component::ParentDir {
+            if resolved.try_exists()? {
+                resolved = resolved.canonicalize()?;
+            }
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
+    }
+    Ok(resolved)
+}
+
 fn destination(path: &Path) -> Result<PathBuf> {
     let name = path.file_name().context("Expected an output file name")?;
     let dir = parent(path).canonicalize()?;
@@ -64,7 +81,9 @@ pub(crate) fn destinations(
         ensure!(
             !extension.eq_ignore_ascii_case("rs")
                 && !extension.eq_ignore_ascii_case("toml")
-                && !path.ends_with("Cargo.lock"),
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.lock")),
             "Refusing to replace source or configuration file {}",
             path.display()
         );
@@ -87,7 +106,7 @@ pub(crate) fn destinations(
                 .with_context(|| format!("Cannot check input {}", input.display()))?;
             ensure!(
                 !targets.contains(&handle),
-                "An output is also a Rust source file: {}",
+                "An output is also an input file: {}",
                 input.display()
             );
         }

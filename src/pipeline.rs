@@ -7,7 +7,7 @@ pub mod collect;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cargo_expand::{find_cargo_manifest, run_cargo_expand};
 use crate::config::Config;
@@ -37,10 +37,24 @@ impl Pipeline {
         }
     }
 
-    /// Run the full generation pipeline
+    /// Generate bindings and protect the configuration file alongside the Rust inputs.
+    pub fn run_from_file(&self, path: &Path) -> Result<()> {
+        let config = Config::load(path)?;
+        if self.diag.verbose() {
+            self.diag
+                .info(format!("Loaded configuration from: {}", path.display()));
+        }
+        self.generate(&config, Some(path))
+    }
+
+    /// Run the full generation pipeline with an in-memory configuration.
     pub fn run(&self, config: &Config) -> Result<()> {
-        let _diagnostics = crate::diagnostics::enter(self.diag);
         config.validate()?;
+        self.generate(config, None)
+    }
+
+    fn generate(&self, config: &Config, source_config: Option<&Path>) -> Result<()> {
+        let _diagnostics = crate::diagnostics::enter(self.diag);
 
         self.diag.debug(format!(
             "Scanning directory: {}",
@@ -145,7 +159,9 @@ impl Pipeline {
         ));
 
         // Step 6: Generate TypeScript files
-        self.generate_output(config, &commands, &type_collection, &rust_files, info)?;
+        let mut inputs = rust_files;
+        inputs.extend(source_config.map(Path::to_owned));
+        self.generate_output(config, &commands, &type_collection, &inputs, info)?;
 
         self.diag.info("Done!");
 

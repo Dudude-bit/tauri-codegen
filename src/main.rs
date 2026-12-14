@@ -8,7 +8,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Generate { config, verbose } => {
-            run_generate(&config, verbose)?;
+            Pipeline::new(verbose).run_from_file(&config)?;
         }
         Commands::Init { output, force } => {
             run_init(&output, force)?;
@@ -16,18 +16,6 @@ fn main() -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Run the generate command
-fn run_generate(config_path: &std::path::Path, verbose: bool) -> Result<()> {
-    let config = Config::load(config_path)?;
-
-    if verbose {
-        println!("Loaded configuration from: {}", config_path.display());
-    }
-
-    let pipeline = Pipeline::new(verbose);
-    pipeline.run(&config)
 }
 
 /// Run the init command
