@@ -38,33 +38,39 @@ pub enum RustType {
 /// import collector (what types are referenced in a generated file?)
 /// need the same recursion; only the visitor action differs.
 pub fn walk_custom_type_names<'a, F: FnMut(&'a str)>(ty: &'a RustType, visit: &mut F) {
-    match ty {
-        RustType::Custom { name, args } => {
+    ty.walk(&mut |ty| {
+        if let RustType::Custom { name, .. } = ty {
             visit(name);
-            for arg in args {
-                walk_custom_type_names(arg, visit);
-            }
         }
-        RustType::Vec(inner)
-        | RustType::Option(inner)
-        | RustType::Result(inner)
-        | RustType::Channel(inner) => {
-            walk_custom_type_names(inner, visit);
-        }
-        RustType::HashMap { key, value } => {
-            walk_custom_type_names(key, visit);
-            walk_custom_type_names(value, visit);
-        }
-        RustType::Tuple(types) => {
-            for t in types {
-                walk_custom_type_names(t, visit);
-            }
-        }
-        RustType::Primitive(_) | RustType::Generic(_) | RustType::Unit | RustType::Unknown(_) => {}
-    }
+    });
 }
 
 impl RustType {
+    pub(crate) fn walk<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
+        visit(self);
+        match self {
+            Self::Custom { args, .. } | Self::Tuple(args) => {
+                for arg in args {
+                    arg.walk(visit);
+                }
+            }
+            Self::Vec(inner) | Self::Option(inner) | Self::Result(inner) | Self::Channel(inner) => {
+                inner.walk(visit)
+            }
+            Self::HashMap { key, value } => {
+                key.walk(visit);
+                value.walk(visit);
+            }
+            Self::Primitive(_) | Self::Generic(_) | Self::Unit | Self::Unknown(_) => {}
+        }
+    }
+
+    pub(crate) fn uses_channel(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |ty| found |= matches!(ty, Self::Channel(_)));
+        found
+    }
+
     /// Shorthand for a non-generic `Custom` reference — avoids the
     /// `{ name: …, args: vec![] }` boilerplate at every construction site.
     pub fn custom(name: impl Into<String>) -> Self {

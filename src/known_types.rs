@@ -101,6 +101,9 @@ pub fn primitive_to_typescript(name: &str) -> Option<&'static str> {
     if name == BOOL_TYPE {
         return Some("boolean");
     }
+    if name == "std::time::Duration" {
+        return Some("{ secs: number; nanos: number }");
+    }
     if is_external_string_type(name) {
         return Some("string");
     }

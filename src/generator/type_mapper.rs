@@ -38,32 +38,21 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
 
         RustType::Channel(inner) => {
             let inner_ts = rust_to_typescript(inner, ctx);
-            format!("Channel<{}>", inner_ts)
+            format!("{}<{inner_ts}>", ctx.channel_type)
         }
 
         RustType::HashMap { key, value } => {
             let key_ts = rust_to_typescript(key, ctx);
             let value_ts = rust_to_typescript(value, ctx);
-
-            // Check if strict key usage is safe for TypeScript Record
-            let use_param_key = match &**key {
-                // bool keys become strings in JSON ("true"/"false") but are invalid in TS Record<bool, ...>
-                RustType::Primitive(p) if p == "bool" => false,
-                // numbers/strings are fine
-                RustType::Primitive(_) => true,
-                // Custom types (enums, newtypes) are assumed to be valid string/number keys
-                RustType::Custom { .. } => true,
-                // Generic Params are assumed to be valid
-                RustType::Generic(_) => true,
-                // Complex types (Vec, Option, etc) cannot be keys in TS Record
-                _ => false,
+            let key_ts = match (key.as_ref(), key_ts.as_str()) {
+                (_, "number" | "string") => key_ts,
+                (_, "unknown") => "string".into(),
+                (RustType::Generic(_) | RustType::Custom { .. }, _) => {
+                    format!("{}<{key_ts}, string | number>", ctx.builtin("Extract"))
+                }
+                _ => "string".into(),
             };
-
-            if use_param_key {
-                format!("Record<{}, {}>", key_ts, value_ts)
-            } else {
-                format!("Record<string, {}>", value_ts)
-            }
+            format!("{}<{key_ts}, {value_ts}>", ctx.builtin("Record"))
         }
 
         RustType::Tuple(types) => {
@@ -76,6 +65,9 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
         }
 
         RustType::Custom { name, args } => {
+            if ctx.strict && !ctx.is_custom_type(crate::utils::simple_name(name)) {
+                return "unknown".into();
+            }
             let base = render_custom_name(name, ctx);
             if args.is_empty() {
                 base
@@ -87,8 +79,7 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
         }
 
         RustType::Generic(name) => {
-            // Generic type parameters are passed through as-is (T, U, etc.)
-            name.clone()
+            super::names::type_binding(name.trim_start_matches("r#").to_owned())
         }
 
         RustType::Unit => "void".to_string(),

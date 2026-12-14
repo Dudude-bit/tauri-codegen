@@ -5,7 +5,7 @@ use super::RustType;
 /// Represents a parsed Tauri command
 #[derive(Debug, Clone)]
 pub struct TauriCommand {
-    /// Name of the command (function name)
+    /// Wire name used by invoke, including any #[tauri::command(rename = "...")] override
     pub name: String,
     /// Function arguments
     pub args: Vec<CommandArg>,
@@ -25,4 +25,10 @@ pub struct CommandArg {
     pub name: String,
     /// Argument type
     pub ty: RustType,
+}
+
+impl TauriCommand {
+    pub(crate) fn types(&self) -> impl Iterator<Item = &RustType> {
+        self.args.iter().map(|arg| &arg.ty).chain(&self.return_type)
+    }
 }

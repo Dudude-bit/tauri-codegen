@@ -27,8 +27,9 @@ pub(crate) fn run_cargo_expand(manifest: &Path) -> Result<ExpandResult> {
         "Cargo.toml not found at {}",
         manifest.display()
     );
+    // Formatted expansion drops hidden Tauri macros containing invoke names and keys.
     let output = Command::new("cargo")
-        .args(["expand", "--lib", "--manifest-path"])
+        .args(["expand", "--lib", "--ugly", "--manifest-path"])
         .arg(&manifest)
         .output()
         .with_context(|| format!("Failed to run cargo expand on {}", manifest.display()))?;

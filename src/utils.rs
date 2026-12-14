@@ -1,124 +1,35 @@
-//! Identifier and path helpers shared across parsing and rendering.
-//!
-//! Case conversions match serde's `rename_all` semantics (see `split_words`
-//! below). `simple_name` strips Rust module paths down to the final
-//! identifier — TypeScript has no concept of `crate::module::Type`, so every
-//! place that renders a Rust type reference to TS must call it.
-//!
-//! Serde treats runs of uppercase letters as word boundaries the same way a
-//! human would: `HTTPServer` is two words (`HTTP`, `Server`) not five
-//! (`H`, `T`, `T`, `P`, `Server`). The earlier naive implementation here
-//! emitted `h_t_t_p_server` for `rename_all = "snake_case"`, which diverges
-//! from the runtime JSON. These helpers fix that by splitting on both
-//! lower→upper and acronym→lower boundaries.
+//! Tauri uses heck for command argument keys. Serde has separate naming rules.
+use heck::{
+    ToKebabCase, ToLowerCamelCase, ToShoutyKebabCase, ToShoutySnakeCase, ToSnakeCase,
+    ToUpperCamelCase,
+};
 
-/// Split an identifier into its constituent lowercase words.
-/// Handles:
-///  * camelCase: `userId` → `["user", "id"]`
-///  * PascalCase: `GetUser` → `["get", "user"]`
-///  * acronyms: `HTTPServer` → `["http", "server"]`
-///  * trailing acronyms: `ParseJSON` → `["parse", "json"]`
-///  * digits as boundaries: `foo1Bar` → `["foo1", "bar"]`
-///  * existing separators: `user_id`, `user-id` → `["user", "id"]`
-///  * leading / repeated underscores collapse (`__private_field` → `["private", "field"]`)
-fn split_words(s: &str) -> Vec<String> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut words: Vec<String> = Vec::new();
-    let mut current = String::new();
-
-    let flush = |current: &mut String, words: &mut Vec<String>| {
-        if !current.is_empty() {
-            words.push(std::mem::take(current).to_lowercase());
-        }
-    };
-
-    for i in 0..chars.len() {
-        let c = chars[i];
-
-        // Explicit separators: always a boundary.
-        if c == '_' || c == '-' || c == ' ' {
-            flush(&mut current, &mut words);
-            continue;
-        }
-
-        if c.is_uppercase() && !current.is_empty() {
-            let prev = chars[i - 1];
-            let next = chars.get(i + 1).copied();
-
-            // camelCase boundary: `userId` → `user` | `Id`
-            // digit boundary:    `foo1Bar` → `foo1` | `Bar`
-            // acronym→lower:     `HTTPServer` → `HTTP` | `Server`
-            //                    (previous char is uppercase AND next is lowercase)
-            let is_camel = prev.is_lowercase() || prev.is_ascii_digit();
-            let is_acronym_end = prev.is_uppercase() && next.is_some_and(|n| n.is_lowercase());
-
-            if is_camel || is_acronym_end {
-                flush(&mut current, &mut words);
-            }
-        }
-
-        current.push(c);
-    }
-    flush(&mut current, &mut words);
-
-    words
-}
-
-/// snake_case → camelCase, PascalCase → camelCase, etc.
-/// Matches serde's `rename_all = "camelCase"` behaviour: the first word
-/// stays fully lowercase, every subsequent word is capitalised.
 pub fn to_camel_case(s: &str) -> String {
-    let mut words = split_words(s).into_iter();
-    let mut result = words.next().unwrap_or_default();
-    for word in words {
-        result.push_str(&capitalise_first(&word));
-    }
-    result
+    s.to_lower_camel_case()
 }
 
-/// snake_case → PascalCase. `HTTPServer` → `HttpServer`.
 pub fn to_pascal_case(s: &str) -> String {
-    let mut result = String::new();
-    for word in split_words(s) {
-        result.push_str(&capitalise_first(&word));
-    }
-    result
+    s.to_upper_camel_case()
 }
 
-/// `HTTPServer` → `http_server`.
 pub fn to_snake_case(s: &str) -> String {
-    split_words(s).join("_")
+    s.to_snake_case()
 }
 
-/// `HTTPServer` → `HTTP_SERVER`.
 pub fn to_screaming_snake_case(s: &str) -> String {
-    to_snake_case(s).to_uppercase()
+    s.to_shouty_snake_case()
 }
 
-/// `HTTPServer` → `http-server`.
 pub fn to_kebab_case(s: &str) -> String {
-    split_words(s).join("-")
+    s.to_kebab_case()
 }
 
-/// `HTTPServer` → `HTTP-SERVER`.
 pub fn to_screaming_kebab_case(s: &str) -> String {
-    to_kebab_case(s).to_uppercase()
+    s.to_shouty_kebab_case()
 }
 
-/// Reduce a `::`-separated Rust path to its final segment. A pure-name
-/// input passes through unchanged. Used everywhere we need to render or
-/// look up a type by its simple identifier (TypeScript output, generator
-/// context membership checks, Tauri-special-type filtering).
 pub fn simple_name(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
-}
-
-fn capitalise_first(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
-        None => String::new(),
-    }
 }
 
 #[cfg(test)]
@@ -135,8 +46,6 @@ mod tests {
 
     #[test]
     fn snake_case_acronyms() {
-        // This used to produce "h_t_t_p_server" — the cardinal bug behind
-        // broken `rename_all = "snake_case"` on enum variants.
         assert_eq!(to_snake_case("HTTPServer"), "http_server");
         assert_eq!(to_snake_case("URLParser"), "url_parser");
         assert_eq!(to_snake_case("XMLHttp"), "xml_http");

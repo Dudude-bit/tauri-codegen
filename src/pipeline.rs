@@ -241,23 +241,16 @@ impl Pipeline {
         filtered_enums: &[RustEnum],
         aliases: &[RustTypeAlias],
     ) -> Result<()> {
-        // Ensure output directories exist before writing files
-        config.ensure_output_directories()?;
-
-        // Create generator context
-        let mut ctx = GeneratorContext::new(config.naming.clone());
-
-        for s in filtered_structs {
-            ctx.register_type(&s.name);
-        }
-        for e in filtered_enums {
-            ctx.register_enum(&e.name);
-        }
-        for alias in aliases {
-            ctx.register_type(&alias.name);
-        }
-
+        let ctx = GeneratorContext::for_pipeline(
+            config.naming.clone(),
+            commands,
+            filtered_structs,
+            filtered_enums,
+            aliases,
+        )?;
         let channel_aliases = collect_channel_type_aliases(commands, &ctx);
+        ctx.validate_channel_aliases(&channel_aliases)?;
+        config.ensure_output_directories()?;
 
         // Generate types.ts — append channel type aliases at the end
         let mut types_content =

@@ -45,8 +45,8 @@ pub struct StructField {
     /// Whether the name came from a serde `rename` or `rename_all` attribute.
     /// Informational only — `name` is always authoritative for TypeScript output.
     pub has_explicit_rename: bool,
-    /// Whether to use undefined instead of null for Option types
-    /// Set via #[ts(optional)] attribute
+    /// An optional key consumes one outer Option, when present.
+    /// A nested Option keeps the value nullable even if the key may be omitted.
     pub use_optional: bool,
     /// Whether the field is flattened via #[serde(flatten)]
     /// If true, the field's type will be intersected with the parent type in TypeScript
@@ -117,4 +117,16 @@ pub enum VariantData {
     Tuple(Vec<RustType>),
     /// Struct variant with named fields
     Struct(Vec<StructField>),
+}
+
+impl RustEnum {
+    pub(crate) fn visit_types(&self, mut visit: impl FnMut(&RustType)) {
+        for variant in &self.variants {
+            match &variant.data {
+                VariantData::Unit => {}
+                VariantData::Tuple(types) => types.iter().for_each(&mut visit),
+                VariantData::Struct(fields) => fields.iter().for_each(|field| visit(&field.ty)),
+            }
+        }
+    }
 }

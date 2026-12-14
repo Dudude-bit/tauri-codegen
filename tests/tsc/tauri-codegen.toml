@@ -1,0 +1,6 @@
+[input]
+source_dir = "src"
+
+[output]
+types_file = "generated/models/types.ts"
+commands_file = "generated/client/commands.ts"

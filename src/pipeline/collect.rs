@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use crate::diagnostics::Diagnostics;
 use crate::models::{
     walk_custom_type_names, RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand,
-    VariantData,
 };
 use crate::parser::{type_parser::Definition, ParsedTypes};
 use crate::resolver::ModuleResolver;
@@ -38,7 +37,7 @@ pub fn collect_reachable_types(
         pending: Vec::new(),
     };
     for cmd in commands {
-        for ty in cmd.args.iter().map(|arg| &arg.ty).chain(&cmd.return_type) {
+        for ty in cmd.types() {
             graph.visit(ty, &cmd.source_file);
         }
     }
@@ -150,21 +149,7 @@ impl Graph<'_> {
                     self.result.structs.push(s);
                 }
                 Definition::Enum(e) => {
-                    for variant in &e.variants {
-                        match &variant.data {
-                            VariantData::Struct(fields) => {
-                                for field in fields {
-                                    self.visit(&field.ty, &e.source_file);
-                                }
-                            }
-                            VariantData::Tuple(types) => {
-                                for ty in types {
-                                    self.visit(ty, &e.source_file);
-                                }
-                            }
-                            VariantData::Unit => {}
-                        }
-                    }
+                    e.visit_types(|ty| self.visit(ty, &e.source_file));
                     self.result.enums.push(e);
                 }
                 Definition::Alias(a) => {
