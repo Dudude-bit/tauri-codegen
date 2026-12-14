@@ -9,6 +9,9 @@
 
 mod helpers;
 mod imports;
+mod type_paths;
+
+pub(crate) use type_paths::TypeScope;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,6 +74,8 @@ pub struct ImportedType {
 /// `type_definitions` and `files[_].local_types` stay consistent.
 #[derive(Debug, Default)]
 pub struct ModuleResolver {
+    // Unlike the file index, keep inline module imports separate here.
+    scopes: HashMap<String, (PathBuf, FileScope)>,
     /// File path -> FileScope
     pub(crate) files: HashMap<PathBuf, FileScope>,
     /// Type name -> list of files that define it
@@ -98,6 +103,9 @@ impl ModuleResolver {
 
     /// Resolve a type name in the context of a specific file
     pub fn resolve_type(&self, type_path: &str, from_file: &Path) -> ResolutionResult {
+        if let Some(local) = self.scoped_type(type_path) {
+            return local;
+        }
         let segments: Vec<&str> = type_path.split("::").filter(|s| !s.is_empty()).collect();
         let type_name = segments.last().copied().unwrap_or("");
 

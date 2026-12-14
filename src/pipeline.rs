@@ -19,7 +19,8 @@ use crate::generator::{
 use crate::known_types;
 use crate::models::{RustEnum, RustStruct, RustType, RustTypeAlias, TauriCommand};
 use crate::parser::{
-    parse_commands, parse_expanded_commands, parse_types, ParseOptions, ParsedTypes,
+    command_parser::commands_in_scope, parse_expanded_commands, parse_types, ParseOptions,
+    ParsedTypes,
 };
 use crate::resolver::ModuleResolver;
 use crate::scanner::Scanner;
@@ -242,40 +243,43 @@ impl Pipeline {
             }
         }
 
-        // First, parse all source files - this registers types in the resolver
-        for file_path in rust_files {
+        // Resolve imports only after every module has been indexed, regardless of scan order.
+        let mut files: Vec<_> = rust_files.iter().enumerate().collect();
+        files.sort_by_key(
+            |(_, file)| match file.file_name().and_then(|n| n.to_str()) {
+                Some("lib.rs") => 0,
+                Some("main.rs") => 1,
+                _ => 2,
+            },
+        );
+        let mut sources = Vec::new();
+        for (order, file_path) in files {
             let content = fs::read_to_string(file_path)
                 .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
             // Build resolver scope for this file
             if let Err(e) = resolver.parse_file(file_path, &content, &base_path) {
-                self.diag.debug(format!(
-                    "Failed to parse imports in {}: {}",
+                self.diag.warn(format!(
+                    "Failed to parse commands in {}: {}",
                     file_path.display(),
                     e
                 ));
+                continue;
             }
-
-            // Parse commands
-            match parse_commands(&content, file_path) {
-                Ok(file_commands) => {
-                    if !file_commands.is_empty() {
-                        self.diag.debug(format!(
-                            "Found {} commands in {}",
-                            file_commands.len(),
-                            file_path.display()
-                        ));
-                    }
-                    commands.extend(file_commands);
-                }
-                Err(e) => {
-                    self.diag.warn(format!(
-                        "Failed to parse commands in {}: {}",
-                        file_path.display(),
-                        e
-                    ));
-                }
+            sources.push((order, file_path, content));
+        }
+        sources.sort_by_key(|(order, _, _)| *order);
+        for (_, file_path, content) in sources {
+            let syntax = syn::parse_file(&content)?;
+            let file_commands = commands_in_scope(&syntax.items, file_path, &resolver);
+            if !file_commands.is_empty() {
+                self.diag.debug(format!(
+                    "Found {} commands in {}",
+                    file_commands.len(),
+                    file_path.display()
+                ));
             }
+            commands.extend(file_commands);
         }
 
         // Pick up macro-generated #[tauri::command] functions from

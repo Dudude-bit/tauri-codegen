@@ -35,8 +35,15 @@ impl ModuleResolver {
             ..Default::default()
         };
 
-        // Process items, including nested modules
-        self.parse_items(&syntax.items, path, &mut scope);
+        self.index_module(
+            &self.module_key(&scope, path),
+            &syntax.items,
+            path,
+            &mut scope,
+        );
+        for name in scope.local_types.keys() {
+            self.register_type_definition(name, path);
+        }
 
         self.module_to_file
             .insert(scope.module_path.clone(), path.to_path_buf());
@@ -45,43 +52,59 @@ impl ModuleResolver {
         Ok(())
     }
 
-    /// Parse items recursively (handles nested modules)
-    pub(super) fn parse_items(&mut self, items: &[Item], path: &Path, scope: &mut FileScope) {
+    /// Keep lexical imports separate. The existing file-level index still
+    /// collects every definition reachable in a source file.
+    pub(super) fn index_module(
+        &mut self,
+        module: &str,
+        items: &[Item],
+        path: &Path,
+        file: &mut FileScope,
+    ) {
+        let mut scope = FileScope::default();
         for item in items {
             match item {
-                Item::Use(item_use) => {
-                    self.parse_use_tree(&item_use.tree, scope, &mut Vec::new());
+                Item::Use(u) => {
+                    let mut prefix = Vec::new();
+                    if u.leading_colon.is_some() {
+                        prefix.push(String::new());
+                    }
+                    Self::parse_use_tree(&u.tree, &mut scope, &mut prefix);
                 }
                 Item::Struct(s) => {
-                    let name = s.ident.to_string();
-                    scope.local_types.insert(name.clone(), TypeKind::Struct);
-                    self.register_type_definition(&name, path);
+                    scope
+                        .local_types
+                        .insert(s.ident.to_string(), TypeKind::Struct);
                 }
                 Item::Enum(e) => {
-                    let name = e.ident.to_string();
-                    scope.local_types.insert(name.clone(), TypeKind::Enum);
-                    self.register_type_definition(&name, path);
+                    scope
+                        .local_types
+                        .insert(e.ident.to_string(), TypeKind::Enum);
                 }
                 Item::Type(t) => {
-                    // Handle type aliases: type Foo = Bar;
                     let name = t.ident.to_string();
-                    scope.local_types.insert(name.clone(), TypeKind::Struct); // Treat as struct-like
-                    self.register_type_definition(&name, path);
-
-                    // Extract the base type name (e.g., "State" from "State<'a, T>")
+                    scope.local_types.insert(name.clone(), TypeKind::Struct);
                     if let Some(base_type) = extract_base_type_name(&t.ty) {
                         scope.type_aliases.insert(name, base_type);
                     }
                 }
                 Item::Mod(m) => {
-                    // Recursively parse types inside inline modules
-                    if let Some((_, mod_items)) = &m.content {
-                        self.parse_items(mod_items, path, scope);
+                    let child = format!("{module}::{}", m.ident);
+                    if let Some((_, items)) = &m.content {
+                        self.index_module(&child, items, path, file);
+                    } else {
+                        self.scopes.entry(child).or_default();
                     }
                 }
                 _ => {}
             }
         }
+        file.local_types.extend(scope.local_types.clone());
+        file.imports.extend(scope.imports.clone());
+        file.wildcard_imports.extend(scope.wildcard_imports.clone());
+        file.type_aliases.extend(scope.type_aliases.clone());
+        self.scopes
+            .insert(module.to_owned(), (path.to_path_buf(), scope));
     }
 
     /// Register a type definition, avoiding duplicates
@@ -94,47 +117,37 @@ impl ModuleResolver {
     }
 
     /// Parse use tree recursively
-    pub(super) fn parse_use_tree(
-        &self,
-        tree: &UseTree,
-        scope: &mut FileScope,
-        prefix: &mut Vec<String>,
-    ) {
+    fn parse_use_tree(tree: &UseTree, scope: &mut FileScope, prefix: &mut Vec<String>) {
         match tree {
             UseTree::Path(path) => {
                 prefix.push(path.ident.to_string());
-                self.parse_use_tree(&path.tree, scope, prefix);
+                Self::parse_use_tree(&path.tree, scope, prefix);
                 prefix.pop();
             }
             UseTree::Name(name) => {
-                let type_name = name.ident.to_string();
-                prefix.push(type_name.clone());
-                scope.imports.insert(
-                    type_name,
-                    ImportedType {
-                        path: prefix.clone(),
-                    },
-                );
-                prefix.pop();
+                let mut path = prefix.clone();
+                if name.ident != "self" || path.is_empty() {
+                    path.push(name.ident.to_string());
+                }
+                scope
+                    .imports
+                    .insert(path.last().unwrap().clone(), ImportedType { path });
             }
             UseTree::Rename(rename) => {
-                let original_name = rename.ident.to_string();
-                let alias = rename.rename.to_string();
-                prefix.push(original_name);
-                scope.imports.insert(
-                    alias,
-                    ImportedType {
-                        path: prefix.clone(),
-                    },
-                );
-                prefix.pop();
+                let mut path = prefix.clone();
+                if rename.ident != "self" || path.is_empty() {
+                    path.push(rename.ident.to_string());
+                }
+                scope
+                    .imports
+                    .insert(rename.rename.to_string(), ImportedType { path });
             }
             UseTree::Glob(_) => {
                 scope.wildcard_imports.push(prefix.clone());
             }
             UseTree::Group(group) => {
                 for item in &group.items {
-                    self.parse_use_tree(item, scope, prefix);
+                    Self::parse_use_tree(item, scope, prefix);
                 }
             }
         }

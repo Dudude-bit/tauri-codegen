@@ -52,7 +52,7 @@ pub fn rust_to_typescript(rust_type: &RustType, ctx: &GeneratorContext) -> Strin
                 // numbers/strings are fine
                 RustType::Primitive(_) => true,
                 // Custom types (enums, newtypes) are assumed to be valid string/number keys
-                RustType::Custom { name: _, .. } => true,
+                RustType::Custom { .. } => true,
                 // Generic Params are assumed to be valid
                 RustType::Generic(_) => true,
                 // Complex types (Vec, Option, etc) cannot be keys in TS Record
@@ -294,6 +294,13 @@ mod tests {
         assert_eq!(primitive_to_typescript("PrimitiveDateTime"), "string");
         assert_eq!(primitive_to_typescript("Date"), "string");
         assert_eq!(primitive_to_typescript("Time"), "string");
+    }
+
+    #[test]
+    fn test_external_types_jiff() {
+        assert_eq!(primitive_to_typescript("DateTime"), "string");
+        assert_eq!(primitive_to_typescript("ZonedDateTime"), "string");
+        assert_eq!(primitive_to_typescript("Timestamp"), "string");
     }
 
     #[test]

@@ -10,8 +10,9 @@ use crate::models::{
     EnumRepresentation, EnumVariant, RustEnum, RustStruct, RustTypeAlias, StructField, VariantData,
 };
 
-use super::type_extractor::parse_type_with_context;
+use super::type_extractor::parse_in_scope;
 use crate::models::StructShape;
+use crate::resolver::{ModuleResolver, TypeScope};
 use expanded::collect_serializable_types;
 use serde_attrs::{
     apply_rename_all, get_serde_rename, has_serde_default, has_serde_flatten, has_serde_skip,
@@ -87,35 +88,46 @@ pub fn parse_types(
     source_file: &Path,
     options: ParseOptions,
 ) -> Result<ParsedTypes> {
-    parse_types_internal(content, source_file, options.expanded, options.include_all)
+    let syntax = syn::parse_file(content)?;
+    let resolver = ModuleResolver::for_items(&syntax.items);
+    Ok(types_in_scope(
+        &syntax.items,
+        source_file,
+        options,
+        &resolver,
+    ))
 }
 
-fn parse_types_internal(
-    content: &str,
+pub(crate) fn types_in_scope(
+    items: &[Item],
     source_file: &Path,
-    expanded: bool,
-    include_all: bool,
-) -> Result<ParsedTypes> {
-    let syntax = syn::parse_file(content)?;
+    options: ParseOptions,
+    resolver: &ModuleResolver,
+) -> ParsedTypes {
+    let ParseOptions {
+        expanded,
+        include_all,
+    } = options;
     let mut parsed = ParsedTypes::default();
 
     // For expanded code, first collect all types that have Serialize/Deserialize impls
     let serializable_types = if expanded {
-        collect_serializable_types(&syntax.items)
+        collect_serializable_types(items)
     } else {
         HashSet::new()
     };
 
     parse_items(
-        &syntax.items,
+        items,
         source_file,
         expanded,
         include_all,
         &serializable_types,
+        &resolver.type_scope(source_file),
         &mut parsed,
     );
 
-    Ok(parsed)
+    parsed
 }
 
 /// Recursively parse items from a list
@@ -125,6 +137,7 @@ fn parse_items(
     expanded: bool,
     include_all: bool,
     serializable_types: &HashSet<String>,
+    scope: &TypeScope<'_>,
     parsed: &mut ParsedTypes,
 ) {
     for item in items {
@@ -143,7 +156,7 @@ fn parse_items(
                 };
 
                 if should_include {
-                    if let Some(s) = parse_struct(item_struct, source_file) {
+                    if let Some(s) = parse_struct(item_struct, source_file, scope) {
                         parsed.structs.push(s);
                     }
                 }
@@ -162,13 +175,13 @@ fn parse_items(
                 };
 
                 if should_include {
-                    if let Some(e) = parse_enum(item_enum, source_file) {
+                    if let Some(e) = parse_enum(item_enum, source_file, scope) {
                         parsed.enums.push(e);
                     }
                 }
             }
             Item::Type(item_type) => {
-                if let Some(alias) = parse_alias(item_type, source_file) {
+                if let Some(alias) = parse_alias(item_type, source_file, scope) {
                     parsed.aliases.push(alias);
                 }
             }
@@ -181,6 +194,7 @@ fn parse_items(
                         expanded,
                         include_all,
                         serializable_types,
+                        &scope.child(&module.ident),
                         parsed,
                     );
                 }
@@ -190,7 +204,11 @@ fn parse_items(
     }
 }
 
-fn parse_alias(item_type: &syn::ItemType, source_file: &Path) -> Option<RustTypeAlias> {
+fn parse_alias(
+    item_type: &syn::ItemType,
+    source_file: &Path,
+    scope: &TypeScope<'_>,
+) -> Option<RustTypeAlias> {
     let name = item_type.ident.to_string();
     let generics: Vec<String> = item_type
         .generics
@@ -203,7 +221,7 @@ fn parse_alias(item_type: &syn::ItemType, source_file: &Path) -> Option<RustType
         .collect();
 
     let generic_params: HashSet<String> = generics.iter().cloned().collect();
-    let target = parse_type_with_context(&item_type.ty, &generic_params);
+    let target = parse_in_scope(&item_type.ty, &generic_params, scope);
 
     Some(RustTypeAlias {
         name,
@@ -297,7 +315,11 @@ fn has_serde_variant_attrs(item: &ItemEnum) -> bool {
 }
 
 /// Parse a struct into our RustStruct representation
-fn parse_struct(item: &ItemStruct, source_file: &Path) -> Option<RustStruct> {
+fn parse_struct(
+    item: &ItemStruct,
+    source_file: &Path,
+    scope: &TypeScope<'_>,
+) -> Option<RustStruct> {
     let name = item.ident.to_string();
 
     // Parse container-level serde attributes (like rename_all)
@@ -334,7 +356,7 @@ fn parse_struct(item: &ItemStruct, source_file: &Path) -> Option<RustStruct> {
                     }
 
                     let field_name = field.ident.as_ref()?.to_string();
-                    let field_type = parse_type_with_context(&field.ty, &generic_params);
+                    let field_type = parse_in_scope(&field.ty, &generic_params, scope);
 
                     // Check for serde rename attribute
                     let explicit_rename = get_serde_rename(&field.attrs);
@@ -379,7 +401,7 @@ fn parse_struct(item: &ItemStruct, source_file: &Path) -> Option<RustStruct> {
                 .enumerate()
                 .map(|(i, field)| StructField {
                     name: format!("{}", i),
-                    ty: parse_type_with_context(&field.ty, &generic_params),
+                    ty: parse_in_scope(&field.ty, &generic_params, scope),
                     has_explicit_rename: false,
                     use_optional: false,
                     is_flatten: false,
@@ -411,7 +433,7 @@ fn parse_struct(item: &ItemStruct, source_file: &Path) -> Option<RustStruct> {
 }
 
 /// Parse an enum into our RustEnum representation
-fn parse_enum(item: &ItemEnum, source_file: &Path) -> Option<RustEnum> {
+fn parse_enum(item: &ItemEnum, source_file: &Path, scope: &TypeScope<'_>) -> Option<RustEnum> {
     let name = item.ident.to_string();
 
     // Extract generic type parameters
@@ -470,7 +492,7 @@ fn parse_enum(item: &ItemEnum, source_file: &Path) -> Option<RustEnum> {
                     let types = unnamed
                         .unnamed
                         .iter()
-                        .map(|f| parse_type_with_context(&f.ty, &generic_params))
+                        .map(|f| parse_in_scope(&f.ty, &generic_params, scope))
                         .collect();
                     VariantData::Tuple(types)
                 }
@@ -485,7 +507,7 @@ fn parse_enum(item: &ItemEnum, source_file: &Path) -> Option<RustEnum> {
                             }
 
                             let field_name = field.ident.as_ref()?.to_string();
-                            let field_type = parse_type_with_context(&field.ty, &generic_params);
+                            let field_type = parse_in_scope(&field.ty, &generic_params, scope);
                             let explicit_rename = get_serde_rename(&field.attrs);
                             let final_name = explicit_rename.clone().unwrap_or(field_name);
                             let use_optional = has_ts_optional(&field.attrs, &field_type);
