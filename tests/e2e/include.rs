@@ -195,6 +195,55 @@ fn cargo_package_root_resolves_binary_imports_from_the_library() {
 }
 
 #[test]
+fn shared_import_alias_keeps_its_public_name() {
+    let p = Project::with_source("mod events;");
+    p.add_source("main.rs", "mod events; fn main() {}");
+    p.add_source(
+        "events.rs",
+        r#"
+        pub struct Entry { pub id: u32 }
+        use self::Entry as Item;
+        #[ts(include)] pub struct Update { pub item: Item }
+        #[tauri::command] fn ping() -> Item { todo!() }
+    "#,
+    );
+    run_generate_ok(&p);
+    let types = fs::read_to_string(p.types_out).unwrap();
+    assert_contains(&types, "export type Item = Entry;");
+    assert_contains(&types, "item: Item;");
+    let commands = fs::read_to_string(p.commands_out).unwrap();
+    assert_contains(&commands, "Promise<Item>");
+}
+
+#[test]
+fn named_binary_without_path_uses_its_cargo_entry_point() {
+    let p = Project::with_source("pub type Data = u32;");
+    fs::write(
+        p.root().join("src-tauri/Cargo.toml"),
+        "[package]\nname='demo'\nautobins=false\n[[bin]]\nname='cli'",
+    )
+    .unwrap();
+    p.add_source(
+        "bin/cli/main.rs",
+        r#"
+        mod details;
+        pub type Data = bool;
+        #[tauri::command] fn ping() -> details::Details { todo!() }
+        fn main() {}
+    "#,
+    );
+    p.add_source(
+        "bin/cli/details.rs",
+        "#[ts(include)] pub struct Details { pub data: crate::Data }",
+    );
+    run_generate_ok(&p);
+    let types = fs::read_to_string(p.types_out).unwrap();
+    assert_contains(&types, "export type Data = boolean;");
+    let commands = fs::read_to_string(p.commands_out).unwrap();
+    assert_contains(&commands, "Promise<Details>");
+}
+
+#[test]
 fn explicit_binary_modules_are_not_inferred_as_additional_targets() {
     let p = Project::with_source("");
     fs::write(

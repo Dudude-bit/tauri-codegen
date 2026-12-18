@@ -112,7 +112,7 @@ impl ModuleResolver {
             let normalized = |key: &str| {
                 let binding = self.lookup(key, Path::new("")).ok()??;
                 let mut def = binding.definition?.clone();
-                let mut info = self.details.get(key)?.clone();
+                let mut info = self.details.get(binding.key)?.clone();
                 info.include = false;
                 if let Some(target) = &mut info.rust_alias_target {
                     if let Some(primary) = shared.get(target) {
@@ -120,7 +120,8 @@ impl ModuleResolver {
                     }
                 }
                 def.bind_references("", &shared, &mut info);
-                Some((def, info))
+                let origin = shared.get(binding.key).map_or(binding.key, String::as_str);
+                Some((origin.to_owned(), def, info))
             };
             let distinct: Vec<_> = shared
                 .iter()
@@ -157,6 +158,26 @@ impl ModuleResolver {
 
     pub(crate) fn index_shared_module(&mut self, path: &Path, items: &[Item], module: &str) {
         self.index_module(module, items, path, &mut FileScope::default());
+        // A public alias is retained in the generated client. Match its two
+        // spellings only if they resolve to the same declaration in both targets.
+        let primary = self.type_scope(path).module;
+        for (key, scope) in &self.scopes {
+            if scope.file != path
+                || !(key == module
+                    || key
+                        .strip_prefix(module)
+                        .is_some_and(|s| s.starts_with("::")))
+            {
+                continue;
+            }
+            for (name, (_, origin)) in &scope.names {
+                if matches!(origin, Origin::Import(_)) {
+                    let alias = format!("{key}::{name}");
+                    self.shared_keys
+                        .insert(alias.clone(), alias.replacen(module, &primary, 1));
+                }
+            }
+        }
     }
 
     pub(crate) fn index_file(

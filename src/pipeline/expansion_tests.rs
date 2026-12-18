@@ -328,6 +328,27 @@ fn library_and_binary_can_reference_one_shared_event_file() {
 }
 
 #[test]
+fn shared_command_with_the_same_argument_keys_is_not_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default_config();
+    config.input.source_dir = dir.path().to_owned();
+    for file in ["main.rs", "lib.rs"] {
+        fs::write(dir.path().join(file), "mod events;").unwrap();
+    }
+    fs::write(
+        dir.path().join("events.rs"),
+        r#"#[tauri::command(rename_all = "snake_case")] fn ping(id: u32) {}"#,
+    )
+    .unwrap();
+    let expanded = "mod events { fn ping(id: u32) {} pub use __cmd__ping; }";
+    let files = Pipeline::scanner(&config).scan().unwrap();
+    let (commands, _) = Pipeline::new(false)
+        .parse_files(&files, &config, Some(expanded))
+        .unwrap();
+    assert_eq!(commands.len(), 1);
+}
+
+#[test]
 fn expansion_keeps_binary_only_and_independently_scanned_child_files() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::default_config();

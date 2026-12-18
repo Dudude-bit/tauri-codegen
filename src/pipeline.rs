@@ -14,7 +14,7 @@ use crate::cargo_expand::run_cargo_expand;
 use crate::config::Config;
 use crate::diagnostics::Diagnostics;
 use crate::generator::{
-    commands_gen::{collect_channel_type_aliases, generate_commands_file},
+    commands_gen::{collect_channel_type_aliases, generate_commands_file, same_invocation},
     types_gen::generate_types_file,
     GeneratorContext,
 };
@@ -317,7 +317,10 @@ impl Pipeline {
                     }
                 });
             }
-            if !commands.iter().any(|(k, c)| k == &key && c == &cmd) {
+            if !commands
+                .iter()
+                .any(|(k, c)| k == &key && same_invocation(c, &cmd))
+            {
                 commands.push((key, cmd));
             }
         }

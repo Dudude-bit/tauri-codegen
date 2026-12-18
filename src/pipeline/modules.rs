@@ -60,7 +60,18 @@ impl Targets {
             targets.library = lib;
         }
         if let Some(bins) = config.get("bin").and_then(|v| v.as_array()) {
-            targets.binaries.extend(bins.iter().filter_map(path));
+            for bin in bins {
+                if let Some(file) = path(bin) {
+                    targets.binaries.insert(file);
+                } else if let Some(name) = bin.get("name").and_then(|v| v.as_str()) {
+                    let dir = targets.base.join("bin");
+                    targets.binaries.insert(dir.join(format!("{name}.rs")));
+                    targets.binaries.insert(dir.join(name).join("main.rs"));
+                    if package.and_then(|p| p.get("name")).and_then(|v| v.as_str()) == Some(name) {
+                        targets.binaries.insert(targets.base.join("main.rs"));
+                    }
+                }
+            }
         }
         Ok(targets)
     }
