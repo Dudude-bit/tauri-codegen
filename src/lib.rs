@@ -1,6 +1,6 @@
 //! # tauri-ts-generator
 //!
-//! A CLI tool and library for generating TypeScript bindings from Tauri commands.
+//! Generate TypeScript bindings for Tauri commands and event payloads.
 //!
 //! This crate scans your Rust code for `#[tauri::command]` macros and automatically generates:
 //! - **TypeScript interfaces** for your Rust structs and enums.
@@ -15,6 +15,24 @@
 //! - **Async Support**: Correctly handles `async` commands.
 //! - **Type Mapping**: Converts Rust types to their TypeScript equivalents.
 //! - **Custom Types**: Supports `struct` and `enum` with `serde` serialization.
+//!
+//! ## Event payloads
+//!
+//! Mark a struct or enum with `#[ts(include)]` to export it and its dependencies
+//! even if no command uses it. The [`TS`] derive registers the helper attribute.
+//!
+//! ```rust
+//! use serde::Serialize;
+//! use tauri_ts_generator::TS;
+//!
+//! #[derive(Clone, Serialize, TS)]
+//! #[ts(include)]
+//! #[serde(rename_all = "camelCase")]
+//! pub struct DownloadProgress {
+//!     pub job_id: u32,
+//!     pub percent: u8,
+//! }
+//! ```
 //!
 //! ## Usage
 //!

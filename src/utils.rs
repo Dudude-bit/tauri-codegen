@@ -33,6 +33,19 @@ pub(crate) fn rust_name(name: &syn::Ident) -> String {
     name.unraw().to_string()
 }
 
+pub(crate) fn string_value(meta: &syn::Meta) -> Option<String> {
+    let syn::Meta::NameValue(nv) = meta else {
+        return None;
+    };
+    let syn::Expr::Lit(lit) = &nv.value else {
+        return None;
+    };
+    let syn::Lit::Str(s) = &lit.lit else {
+        return None;
+    };
+    Some(s.value())
+}
+
 pub fn simple_name(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }

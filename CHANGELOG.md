@@ -4,6 +4,26 @@ All notable changes to `tauri-ts-generator` are listed here. Format
 loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [SemVer](https://semver.org/).
 
+## 2.3.0 — 2026-12-18
+
+### Added
+
+- Mark a struct or enum with `#[ts(include)]` to export it and its dependencies
+  to TypeScript even if no command uses it. This works for event-only projects
+  and shares models with command bindings
+  ([#5](https://github.com/Dudude-bit/tauri-codegen/issues/5), thanks @pipe01).
+  The existing `TS` derive in `tauri-ts-generator-derive` 0.1.1 supports the marker.
+
+### Fixed
+
+- With `use_cargo_expand`, generate commands and models from the active library
+  configuration. Respect file exclusions, conditional imports, fields and
+  variants. Keep commands and models from binary targets.
+- Follow Rust module names through `#[path]`, including nested files and
+  shared event definitions. Preserve renamed commands with raw identifiers.
+- Keep unresolved external types distinct from exported enums and unit structs
+  with the same name.
+
 ## 2.2.0 — 2026-12-15
 
 ### Added

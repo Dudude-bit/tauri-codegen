@@ -59,29 +59,40 @@ impl ModuleResolver {
     /// Parse a file and extract its scope (imports, local types, submodules)
     pub fn parse_file(&mut self, path: &Path, content: &str, base_path: &Path) -> Result<()> {
         let syntax = syn::parse_file(content)?;
-        self.index_file(path, &syntax.items, base_path);
+        self.index_file(path, &syntax.items, base_path, None);
         self.index_definitions(path, &syntax.items);
         Ok(())
     }
 
     pub(crate) fn index_definitions(&mut self, path: &Path, items: &[Item]) {
+        let module = self.type_scope(path).module;
+        self.index_definitions_in(path, items, &module);
+    }
+
+    pub(crate) fn index_definitions_in(&mut self, path: &Path, items: &[Item], base: &str) {
         let mut definitions = std::mem::take(&mut self.definitions);
         let mut details = std::mem::take(&mut self.details);
+        let mut included = std::mem::take(&mut self.included);
+        let mut shared_keys = std::mem::take(&mut self.shared_keys);
+        let primary = self.type_scope(path).module;
         visit_definitions(
             items,
             path,
             ParseOptions::SOURCE_ALL,
-            self,
-            |module, def, info| {
+            &self.module_scope(base),
+            |module, mut def, info| {
                 let key = format!("{module}::{}", def.name());
+                if base != primary {
+                    shared_keys.insert(key.clone(), key.replacen(base, &primary, 1));
+                }
                 let values = definitions.entry(def.name().to_owned()).or_default();
                 if path == Path::new("<cargo-expand>") {
-                    match values.iter().filter(|(item, _)| *item == key).count() {
-                        0 => {}
-                        1 => return,
-                        // Multiple source definitions behind cfg. Expansion selects the active one.
-                        _ => values.retain(|(item, _)| *item != key),
+                    if let Some(scope) = self.scopes.get(module) {
+                        def.set_source(&scope.file);
                     }
+                }
+                if info.include {
+                    included.insert(key.clone(), def.source().to_owned());
                 }
                 details.insert(key.clone(), info);
                 values.push((key, def));
@@ -89,31 +100,96 @@ impl ModuleResolver {
         );
         self.definitions = definitions;
         self.details = details;
+        self.included = included;
+        self.shared_keys = shared_keys;
     }
 
-    // Resolve generated items in their own modules, while source declarations
-    // retain their original serde attributes and file locations.
+    // Sharing a file does not imply sharing its wire format. A crate-relative
+    // reference can differ between targets, including through nested types.
+    pub(crate) fn resolve_shared_types(&mut self) {
+        let mut shared = std::mem::take(&mut self.shared_keys);
+        while !shared.is_empty() {
+            let normalized = |key: &str| {
+                let binding = self.lookup(key, Path::new("")).ok()??;
+                let mut def = binding.definition?.clone();
+                let mut info = self.details.get(binding.key)?.clone();
+                info.include = false;
+                if let Some(target) = &mut info.rust_alias_target {
+                    if let Some(primary) = shared.get(target) {
+                        target.clone_from(primary);
+                    }
+                }
+                def.bind_references("", &shared, &mut info);
+                let origin = shared.get(binding.key).map_or(binding.key, String::as_str);
+                Some((origin.to_owned(), def, info))
+            };
+            let distinct: Vec<_> = shared
+                .iter()
+                .filter(|(key, primary)| {
+                    !matches!(
+                        (normalized(key), normalized(primary)),
+                        (Some(a), Some(b)) if a == b
+                    )
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            if distinct.is_empty() {
+                break;
+            }
+            for key in distinct {
+                shared.remove(&key);
+            }
+        }
+        self.shared_keys = shared;
+    }
+
     pub(crate) fn merge_expanded_scopes(&mut self, items: &[Item]) {
         let expanded = Self::for_items(items);
         for (module, scope) in expanded.scopes {
-            let dest = self.scopes.entry(module).or_insert_with(|| ModuleScope {
-                file: "<cargo-expand>".into(),
-                ..Default::default()
-            });
-            for (name, binding) in scope.names {
-                dest.names.entry(name).or_insert(binding);
+            let dest = self.scopes.entry(module).or_default();
+            if dest.file.as_os_str().is_empty() {
+                dest.file = "<cargo-expand>".into();
             }
-            for glob in scope.globs {
-                if !dest.globs.contains(&glob) {
-                    dest.globs.push(glob);
+            // Mutually exclusive imports may be ambiguous in the unexpanded file.
+            dest.names = scope.names;
+            dest.globs = scope.globs;
+        }
+    }
+
+    pub(crate) fn index_shared_module(&mut self, path: &Path, items: &[Item], module: &str) {
+        self.index_module(module, items, path, &mut FileScope::default());
+        // A public alias is retained in the generated client. Match its two
+        // spellings only if they resolve to the same declaration in both targets.
+        let primary = self.type_scope(path).module;
+        for (key, scope) in &self.scopes {
+            if scope.file != path
+                || !(key == module
+                    || key
+                        .strip_prefix(module)
+                        .is_some_and(|s| s.starts_with("::")))
+            {
+                continue;
+            }
+            for (name, (_, origin)) in &scope.names {
+                if matches!(origin, Origin::Import(_)) {
+                    let alias = format!("{key}::{name}");
+                    self.shared_keys
+                        .insert(alias.clone(), alias.replacen(module, &primary, 1));
                 }
             }
         }
     }
 
-    pub(crate) fn index_file(&mut self, path: &Path, items: &[Item], base_path: &Path) {
+    pub(crate) fn index_file(
+        &mut self,
+        path: &Path,
+        items: &[Item],
+        base_path: &Path,
+        module: Option<&str>,
+    ) {
         if let Some(previous) = self.files.remove(path) {
             self.scopes.retain(|_, scope| scope.file != path);
+            self.included.retain(|_, source| source != path);
             for name in previous.local_types.keys() {
                 if let Some(files) = self.type_definitions.get_mut(name) {
                     files.retain(|file| file != path);
@@ -141,7 +217,11 @@ impl ModuleResolver {
             ..Default::default()
         };
 
-        self.index_module(&self.module_key(&scope, path), items, path, &mut scope);
+        let module = module
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.module_key(&scope, path));
+        scope.module_path = module.split("::").map(str::to_owned).collect();
+        self.index_module(&module, items, path, &mut scope);
         for name in scope.local_types.keys() {
             self.register_type_definition(name, path);
         }

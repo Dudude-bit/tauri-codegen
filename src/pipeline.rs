@@ -3,17 +3,18 @@
 //! Flow: Scan -> Parse -> Resolve -> Collect -> Generate
 
 pub mod collect;
+mod modules;
 
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::cargo_expand::{find_cargo_manifest, run_cargo_expand};
+use crate::cargo_expand::run_cargo_expand;
 use crate::config::Config;
 use crate::diagnostics::Diagnostics;
 use crate::generator::{
-    commands_gen::{collect_channel_type_aliases, generate_commands_file},
+    commands_gen::{collect_channel_type_aliases, generate_commands_file, same_invocation},
     types_gen::generate_types_file,
     GeneratorContext,
 };
@@ -62,7 +63,7 @@ impl Pipeline {
         ));
 
         // Step 1: Scan for Rust files
-        let rust_files = self.scan_files(config)?;
+        let rust_files = Self::scanner(config).scan()?;
 
         self.diag
             .debug(format!("Found {} Rust files", rust_files.len()));
@@ -71,9 +72,7 @@ impl Pipeline {
         let expanded_code = if config.input.use_cargo_expand {
             let manifest = config
                 .input
-                .cargo_manifest
-                .clone()
-                .or_else(|| find_cargo_manifest(&config.input.source_dir))
+                .manifest()
                 .context("Cannot run cargo expand without Cargo.toml. Set input.cargo_manifest.")?;
             self.diag
                 .info(format!("Running cargo expand on {}", manifest.display()));
@@ -95,7 +94,7 @@ impl Pipeline {
         // the Rust backend only ever routes to one of them. Fail loudly.
         self.check_duplicate_command_names(&commands)?;
 
-        // Step 3: Collect and resolve types used in commands
+        // Step 3: Resolve command types and explicit exports.
         let collect::Collected {
             models: type_collection,
             info,
@@ -169,12 +168,11 @@ impl Pipeline {
     }
 
     /// Step 1: Scan for Rust files
-    fn scan_files(&self, config: &Config) -> Result<Vec<PathBuf>> {
-        let scanner = Scanner::new(
+    fn scanner(config: &Config) -> Scanner {
+        Scanner::new(
             config.input.source_dir.clone(),
             config.input.exclude.clone(),
-        );
-        scanner.scan()
+        )
     }
 
     /// Step 2: Parse all files and build module resolver
@@ -185,65 +183,148 @@ impl Pipeline {
         expanded_code: Option<&str>,
     ) -> Result<(Vec<TauriCommand>, ModuleResolver)> {
         let mut resolver = ModuleResolver::new();
-        let mut sources = Vec::new();
+        let mut sources = BTreeMap::new();
+        let scanner = Self::scanner(config);
+        let targets = modules::Targets::discover(&config.input)?;
+        let lib = &targets.library;
+        let skip_lib = expanded_code.is_some()
+            && lib.is_file()
+            && lib
+                .strip_prefix(&config.input.source_dir)
+                .is_ok_and(|p| scanner.is_excluded(p));
         let mut files: Vec<_> = rust_files.iter().collect();
-        files.sort_by_key(|file| {
-            (
-                match file.file_name().and_then(|n| n.to_str()) {
-                    Some("lib.rs") => 0,
-                    Some("main.rs") => 1,
-                    _ => 2,
-                },
-                *file,
-            )
-        });
-
+        if skip_lib {
+            // Expansion still includes the root. Only its module declarations
+            // tell us which items belong to independently scanned files.
+            files.push(lib);
+        }
         for path in files {
             let source = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read file: {}", path.display()))?;
             let mut syntax = syn::parse_file(&source)
                 .with_context(|| format!("Failed to parse Rust source: {}", path.display()))?;
-            let base = if expanded_code.is_some() && rust_files.len() == 1 {
+            if skip_lib && path == lib {
+                syntax.items.retain(|i| matches!(i, syn::Item::Mod(_)));
+            }
+            retain_bindings(&mut syntax.items);
+            sources.insert(path.clone(), syntax.items);
+        }
+        let mut expanded = expanded_code
+            .map(syn::parse_file)
+            .transpose()
+            .context("Failed to parse cargo expand output")?;
+        let layout = modules::Modules::from_sources(
+            &sources,
+            &config.input.source_dir,
+            &targets,
+            expanded.as_ref(),
+        )?;
+        if sources.contains_key(lib) || expanded.is_some() {
+            resolver.library_name = targets.library_name;
+        }
+        for (path, items) in &sources {
+            let base = if expanded_code.is_some() && sources.len() == 1 {
                 path.as_path()
             } else {
                 &config.input.source_dir
             };
-            resolver.index_file(path, &syntax.items, base);
-            retain_bindings(&mut syntax.items);
-            if !syntax.items.is_empty() {
-                sources.push((path, syntax.items));
+            let names = layout
+                .names
+                .get(path)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            resolver.index_file(path, items, base, names.first().map(String::as_str));
+            for module in names.iter().skip(1) {
+                resolver.index_shared_module(path, items, module);
             }
         }
-
-        let expanded = expanded_code
-            .map(syn::parse_file)
-            .transpose()
-            .context("Failed to parse cargo expand output")?;
-        if let Some(syntax) = &expanded {
-            resolver.merge_expanded_scopes(&syntax.items);
+        if skip_lib {
+            sources.remove(lib);
         }
 
+        if let Some(syntax) = &mut expanded {
+            if !config.input.exclude.is_empty() {
+                layout.filter_expanded(
+                    &mut syntax.items,
+                    &config.input.source_dir,
+                    &scanner,
+                    skip_lib,
+                    || {
+                        let manifest = config
+                            .input
+                            .manifest()
+                            .context("Cannot disambiguate modules without Cargo.toml")?;
+                        crate::cargo_expand::active_files(&manifest)
+                    },
+                )?;
+            }
+            resolver.merge_expanded_scopes(&syntax.items);
+        }
         let mut commands = Vec::new();
-        let mut source_names = HashSet::new();
-        for (path, items) in sources {
-            resolver.index_definitions(path, &items);
-            for (key, command) in commands_in_scope(&items, path, &resolver, false) {
-                if expanded.is_some() {
-                    source_names.insert(key);
+        let mut secondary = Vec::new();
+        let mut command_sources = HashMap::new();
+        for (path, items) in &sources {
+            let primary = resolver.type_scope(path).module;
+            let modules = layout
+                .names
+                .get(path)
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(&primary));
+            for module in modules {
+                let scope = resolver.module_scope(module);
+                let raw = commands_in_scope(items, path, &scope, false);
+                if expanded.is_some() && !scope.is_binary() {
+                    // Only the library expansion knows which cfg branches are active.
+                    command_sources.extend(raw.into_iter().map(|(key, _)| (key, path)));
+                } else {
+                    resolver.index_definitions_in(path, items, module);
+                    if module == &primary {
+                        commands.extend(raw);
+                    } else {
+                        secondary.extend(
+                            raw.into_iter()
+                                .map(|(key, cmd)| (key.replacen(module, &primary, 1), cmd)),
+                        );
+                    }
                 }
-                commands.push(command);
             }
         }
         if let Some(syntax) = expanded {
             let path = std::path::Path::new("<cargo-expand>");
             resolver.index_definitions(path, &syntax.items);
-            for (key, command) in commands_in_scope(&syntax.items, path, &resolver, true) {
-                if !source_names.contains(&key) {
-                    commands.push(command);
+            for (key, mut command) in
+                commands_in_scope(&syntax.items, path, &resolver.root_scope(), true)
+            {
+                if let Some(source) = command_sources.get(&key) {
+                    command.source_file.clone_from(source);
                 }
+                commands.push((key, command));
             }
         }
-        Ok((commands, resolver))
+        resolver.resolve_shared_types();
+        for (key, mut cmd) in secondary {
+            for ty in cmd
+                .args
+                .iter_mut()
+                .map(|a| &mut a.ty)
+                .chain(&mut cmd.return_type)
+            {
+                ty.rewrite(&mut |ty| {
+                    if let RustType::Custom { name, .. } = ty {
+                        if let Some(primary) = resolver.shared_keys.get(name) {
+                            name.clone_from(primary);
+                        }
+                    }
+                });
+            }
+            if !commands
+                .iter()
+                .any(|(k, c)| k == &key && same_invocation(c, &cmd))
+            {
+                commands.push((key, cmd));
+            }
+        }
+        Ok((commands.into_iter().map(|(_, cmd)| cmd).collect(), resolver))
     }
 
     /// Step 6: Generate TypeScript output files

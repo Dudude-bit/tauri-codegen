@@ -1,4 +1,4 @@
-//! Follow the type graph from command signatures. A Rust declaration is
+//! Follow types from command signatures and explicit exports. A Rust declaration is
 //! identified by its module path, while TypeScript has one flat namespace.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -51,6 +51,9 @@ pub(super) fn collect_models(
         requested: HashMap::new(),
         pending: Vec::new(),
     };
+    for (key, source) in &resolver.included {
+        graph.enqueue(key, source, true);
+    }
     for cmd in commands {
         for ty in cmd.types() {
             graph.visit(ty, &cmd.source_file, None);
@@ -112,7 +115,7 @@ impl Graph<'_> {
         self.names.insert(name.into(), (key.into(), file.into()));
     }
 
-    fn enqueue(&mut self, path: &str, from: &Path, in_signature: bool) {
+    fn enqueue(&mut self, path: &str, from: &Path, is_root: bool) {
         let name = simple_name(path);
         let binding = match self.resolver.lookup(path, from) {
             Ok(Some(binding)) => binding,
@@ -130,7 +133,7 @@ impl Graph<'_> {
         };
         let first = !self.requested.contains_key(binding.key);
         let requests = self.requested.entry(binding.key.into()).or_default();
-        if in_signature || name != simple_name(binding.key) {
+        if is_root || name != simple_name(binding.key) {
             requests.insert(name.into());
         }
         if !first {

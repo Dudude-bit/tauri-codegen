@@ -39,6 +39,25 @@ fn a_foreign_path_is_not_a_local_type_with_the_same_last_segment() {
 }
 
 #[test]
+fn included_names_do_not_change_unresolved_payloads() {
+    let (types, _, warnings) = outputs(
+        r#"
+        mod events {
+            #[ts(include)] pub struct Status;
+            #[ts(include)] pub enum State { New, Old }
+        }
+        #[serde(tag = "kind")]
+        enum Change { New(other::Status) }
+        struct Payload { #[serde(flatten)] state: other::State }
+        #[tauri::command] fn get() -> (Change, Payload) { todo!() }
+        "#,
+    );
+    assert!(warnings.contains("other::State"), "{warnings}");
+    assert!(!warnings.contains("targets enum"), "{warnings}");
+    assert!(types.contains(r#"({ kind: "New" } & unknown)"#), "{types}");
+}
+
+#[test]
 fn explicit_distinct_names_disambiguate_models_with_the_same_rust_name() {
     let (types, commands, _) = outputs(
         r#"

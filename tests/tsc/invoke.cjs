@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 global.window = global;
 const { mockIPC, clearMocks } = require("@tauri-apps/api/mocks");
-const { run } = require("./dist/client.js");
+const { run, progressEvent } = require("./dist/client.js");
 
 const calls = [];
 const user = { id: 7, name: "Ada" };
@@ -11,9 +11,10 @@ mockIPC((cmd, args) => {
   if (cmd === "get_user") return user;
   if (cmd === "get_events") return [{ userId: 7, occurredAt: at }];
   if (cmd === "post-change") return at;
-});
+}, { shouldMockEvents: true });
 
-run().then(value => {
+run().then(async value => {
+  assert.deepEqual(await progressEvent(), [42]);
   assert.equal(value, at);
   assert.deepEqual(calls, [
     ["get_user", { id: 7 }],

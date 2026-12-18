@@ -1,6 +1,6 @@
 # tauri-ts-generator
 
-Generate TypeScript bindings for Tauri 2 from Rust command signatures. The default
+Generate TypeScript bindings for Tauri 2 commands and event payloads. The default
 configuration writes shared models to `src/generated/types.ts` and typed wrappers
 around `invoke` to `src/generated/commands.ts`.
 
@@ -8,7 +8,7 @@ around `invoke` to `src/generated/commands.ts`.
 
 - Each Rust file is parsed once. The generator follows references from command
   arguments and return values through modules, imports, re-exports and type aliases.
-  It exports only reachable models.
+  Use `#[ts(include)]` to [export additional models](#event-payloads) and their dependencies.
 - Serde attributes control field and variant names, tags, optional properties and
   flattened fields. The generator handles raw Rust identifiers, escaped strings and
   property names such as `"user-id"`.
@@ -53,6 +53,49 @@ A Rust syntax error, failed requested expansion, ambiguous import or duplicate n
 stops generation. Unknown external types produce a warning and a TypeScript
 `unknown` value. Use explicit aliases for different declarations that share a name.
 
+## Event payloads
+
+Use `#[ts(include)]` on a struct or enum to export it to `types.ts` even when no
+command refers to it. The generator follows nested types automatically and
+emits each model once. With no commands, `commands.ts` is an empty module.
+The marker has no effect on serialization, field names or the event name.
+
+With the CLI, add `tauri-ts-generator-derive = "0.1.1"` under `[dependencies]`
+in `src-tauri/Cargo.toml` to register the attribute. If your application already
+depends on `tauri-ts-generator`, you can import `tauri_ts_generator::TS` instead.
+
+```rust
+use serde::Serialize;
+use tauri_ts_generator_derive::TS;
+
+#[derive(Clone, Serialize, TS)]
+#[ts(include)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub job_id: u32,
+    pub percent: u8,
+}
+```
+
+Run `tauri-ts-generator generate`. In a file under `src/`, pass the generated
+type to Tauri's listener. Your application still chooses the event name.
+
+```typescript
+import { listen } from "@tauri-apps/api/event";
+import type { DownloadProgress } from "./generated/types";
+
+const unlisten = await listen<DownloadProgress>("download-progress", ({ payload }) => {
+  console.log(payload.jobId, payload.percent);
+});
+// Call unlisten() when the listener is no longer needed.
+```
+
+With `input.use_cargo_expand = true`, the CLI reads the active commands, markers,
+fields and variants of the library target. If conditional module declarations
+make a file exclusion ambiguous, it also asks `cargo rustc` for the library's
+input files. Binary targets and projects without expansion are scanned as
+written, without evaluating `cfg` or `cfg_attr`.
+
 ## Build script (`build.rs`) integration
 
 Add the library as a build dependency to regenerate bindings when your Rust sources change.
@@ -60,7 +103,7 @@ Add the library as a build dependency to regenerate bindings when your Rust sour
 ```toml
 # src-tauri/Cargo.toml
 [build-dependencies]
-tauri-ts-generator = "2.2"
+tauri-ts-generator = "2.3"
 ```
 
 Keep the existing Tauri build step and add the generator in the same script.
@@ -74,7 +117,7 @@ use tauri_ts_generator::pipeline::Pipeline;
 fn main() {
     tauri_build::build(); // keep the existing Tauri build step
 
-    // Only regenerate when the Rust command sources change.
+    // Regenerate when commands or models change.
     println!("cargo:rerun-if-changed=src");
 
     let config = Config {
@@ -110,9 +153,9 @@ Defines where the generator looks for code.
 | Key | Description | Default |
 |-----|-------------|---------|
 | `source_dir` | Root directory of your Rust source code. | `"src-tauri/src"` |
-| `exclude` | List of directories or files to ignore. | `["tests", "target"]` |
+| `exclude` | Directory or file names to ignore at any depth under `source_dir`. | `["tests", "target"]` |
 | `use_cargo_expand` | Enable to discover macro-generated types **and** `#[tauri::command]` functions (requires `cargo-expand` installed). | `false` |
-| `cargo_manifest` | Path to `Cargo.toml` for `cargo-expand`. Auto-detected if empty. | `None` |
+| `cargo_manifest` | Path to `Cargo.toml` for custom target paths and macro expansion. Auto-detected if omitted. | `None` |
 
 ### `[output]` Section
 Defines where the generated TypeScript files are saved.
@@ -386,7 +429,8 @@ tauri-ts-generator --version
 ## Checking a local build
 
 From the repository root, run the Rust tests and compile the example TypeScript
-client. The last command verifies actual invocation payloads with Tauri's mock IPC.
+client. The last command verifies invocation payloads and an event round trip
+with Tauri's mock IPC.
 
 ```sh
 cargo test --workspace --locked -j 2 -- --test-threads=2

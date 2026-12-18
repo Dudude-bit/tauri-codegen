@@ -1,6 +1,22 @@
 import type { Channel } from "@tauri-apps/api/core";
+import { emit, listen } from "@tauri-apps/api/event";
 import { dispatch, fetchReport, getEvents, getUser, inspectTree, postChange, watch } from "./generated/client/commands";
-import type { Change, Entry, Event, Outcome, Payload, Record, Row, Timestamp, User, ValueTree, WatchOnEventChannelType } from "./generated/models/types";
+import type { Change, DownloadProgress, Entry, Event, Outcome, Payload, Record, Row, Timestamp, User, ValueTree, WatchOnEventChannelType } from "./generated/models/types";
+
+export async function progressEvent() {
+  const received: number[] = [];
+  const unlisten = await listen<DownloadProgress>("download-progress", ({ payload }) => {
+    if (payload.state.kind === "Running") received.push(payload.state.percent);
+  });
+  try {
+    await emit<DownloadProgress>("download-progress", {
+      jobId: 7, state: { kind: "Running", percent: 42 }
+    });
+  } finally {
+    unlisten();
+  }
+  return received;
+}
 
 const at = "2026-12-14T19:00:00Z";
 const local: Timestamp = { seconds: 42 };
@@ -22,6 +38,9 @@ export function subscribe(channel: Channel<WatchOnEventChannelType>) {
 }
 
 export function checkTypes() {
+  // @ts-expect-error A running download needs a percentage.
+  const incomplete: DownloadProgress = { jobId: 7, state: { kind: "Running" } };
+  void incomplete;
   const ping: Change = { "event-kind": "special \"event\"" };
   const result: Promise<string> = postChange(7, ping, local);
   // @ts-expect-error Only the application's Timestamp has a seconds field.

@@ -1,6 +1,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::ipc::Channel as Events;
+use tauri_ts_generator::TS;
+
+#[derive(Serialize, TS)]
+#[ts(include)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub job_id: u32,
+    pub state: DownloadState,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+pub enum DownloadState {
+    Running { percent: u8 },
+    Done,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct User {

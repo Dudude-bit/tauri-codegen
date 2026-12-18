@@ -15,7 +15,7 @@ pub(crate) use type_paths::TypeScope;
 
 use crate::models::{RustType, RustTypeAlias};
 use crate::utils::simple_name;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::parser::type_parser::{Definition, ModelInfo};
@@ -72,7 +72,10 @@ pub struct ImportedType {
 /// declarations grouped by the simple name exposed in TypeScript.
 #[derive(Debug, Default)]
 pub struct ModuleResolver {
+    pub(crate) library_name: Option<String>,
+    pub(crate) shared_keys: HashMap<String, String>,
     definitions: HashMap<String, Vec<(String, Definition)>>,
+    pub(crate) included: BTreeMap<String, PathBuf>,
     pub(crate) details: HashMap<String, ModelInfo>,
     scopes: HashMap<String, ModuleScope>,
     files: HashMap<PathBuf, FileScope>,
@@ -168,6 +171,10 @@ impl ModuleResolver {
             None => self.resolve_path_in(&scope.module, &parts, &mut HashMap::new())?,
         };
         let resolved = canonical.as_deref().unwrap_or(path);
+        let resolved = self
+            .shared_keys
+            .get(resolved)
+            .map_or(resolved, String::as_str);
         let name = simple_name(resolved);
         let Some(choices) = self.definitions.get(name) else {
             // cargo expand may be the only source of a macro-generated name.

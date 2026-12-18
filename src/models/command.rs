@@ -19,7 +19,7 @@ pub struct TauriCommand {
 }
 
 /// Represents a function argument
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CommandArg {
     /// Argument name
     pub name: String,

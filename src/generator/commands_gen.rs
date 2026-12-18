@@ -119,6 +119,16 @@ pub(super) fn argument_names(arg: &CommandArg, cmd: &TauriCommand) -> (String, S
     (binding(camel), key)
 }
 
+pub(crate) fn same_invocation(a: &TauriCommand, b: &TauriCommand) -> bool {
+    a.source_file == b.source_file
+        && a.name == b.name
+        && a.return_type == b.return_type
+        && a.args == b.args
+        && a.args
+            .iter()
+            .all(|arg| argument_names(arg, a) == argument_names(arg, b))
+}
+
 fn generate_command_function(cmd: &TauriCommand, ctx: &GeneratorContext) -> String {
     let name = function_name(cmd, ctx);
     let mut params = Vec::with_capacity(cmd.args.len());
