@@ -218,19 +218,25 @@ impl Pipeline {
             &config.input.source_dir,
             &targets,
             expanded.as_ref(),
-        );
+        )?;
+        if sources.contains_key(lib) || expanded.is_some() {
+            resolver.library_name = targets.library_name;
+        }
         for (path, items) in &sources {
             let base = if expanded_code.is_some() && sources.len() == 1 {
                 path.as_path()
             } else {
                 &config.input.source_dir
             };
-            resolver.index_file(
-                path,
-                items,
-                base,
-                layout.names.get(path).map(String::as_str),
-            );
+            let names = layout
+                .names
+                .get(path)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            resolver.index_file(path, items, base, names.first().map(String::as_str));
+            for module in names.iter().skip(1) {
+                resolver.index_shared_module(path, items, module);
+            }
         }
         if skip_lib {
             sources.remove(lib);
@@ -254,33 +260,68 @@ impl Pipeline {
             }
             resolver.merge_expanded_scopes(&syntax.items);
         }
-        for (alias, primary) in layout.shared {
-            resolver.link_shared_module(&alias, primary);
-        }
-
         let mut commands = Vec::new();
+        let mut secondary = Vec::new();
         let mut command_sources = HashMap::new();
         for (path, items) in &sources {
-            let raw = commands_in_scope(items, path, &resolver, false);
-            if expanded.is_some() && !resolver.type_scope(path).is_binary() {
-                // Only the library expansion knows which cfg branches are active.
-                command_sources.extend(raw.into_iter().map(|(key, _)| (key, path)));
-            } else {
-                resolver.index_definitions(path, items);
-                commands.extend(raw.into_iter().map(|(_, cmd)| cmd));
+            let primary = resolver.type_scope(path).module;
+            let modules = layout
+                .names
+                .get(path)
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(&primary));
+            for module in modules {
+                let scope = resolver.module_scope(module);
+                let raw = commands_in_scope(items, path, &scope, false);
+                if expanded.is_some() && !scope.is_binary() {
+                    // Only the library expansion knows which cfg branches are active.
+                    command_sources.extend(raw.into_iter().map(|(key, _)| (key, path)));
+                } else {
+                    resolver.index_definitions_in(path, items, module);
+                    if module == &primary {
+                        commands.extend(raw);
+                    } else {
+                        secondary.extend(
+                            raw.into_iter()
+                                .map(|(key, cmd)| (key.replacen(module, &primary, 1), cmd)),
+                        );
+                    }
+                }
             }
         }
         if let Some(syntax) = expanded {
             let path = std::path::Path::new("<cargo-expand>");
             resolver.index_definitions(path, &syntax.items);
-            for (key, mut command) in commands_in_scope(&syntax.items, path, &resolver, true) {
+            for (key, mut command) in
+                commands_in_scope(&syntax.items, path, &resolver.root_scope(), true)
+            {
                 if let Some(source) = command_sources.get(&key) {
                     command.source_file.clone_from(source);
                 }
-                commands.push(command);
+                commands.push((key, command));
             }
         }
-        Ok((commands, resolver))
+        resolver.resolve_shared_types();
+        for (key, mut cmd) in secondary {
+            for ty in cmd
+                .args
+                .iter_mut()
+                .map(|a| &mut a.ty)
+                .chain(&mut cmd.return_type)
+            {
+                ty.rewrite(&mut |ty| {
+                    if let RustType::Custom { name, .. } = ty {
+                        if let Some(primary) = resolver.shared_keys.get(name) {
+                            name.clone_from(primary);
+                        }
+                    }
+                });
+            }
+            if !commands.iter().any(|(k, c)| k == &key && c == &cmd) {
+                commands.push((key, cmd));
+            }
+        }
+        Ok((commands.into_iter().map(|(_, cmd)| cmd).collect(), resolver))
     }
 
     /// Step 6: Generate TypeScript output files

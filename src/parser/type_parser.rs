@@ -94,7 +94,7 @@ pub fn parse_types(
     ))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ModelInfo {
     pub include: bool,
     pub warnings: Vec<String>,
@@ -105,7 +105,7 @@ pub(crate) struct ModelInfo {
     pub tuple_options: std::collections::HashMap<usize, Vec<bool>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Definition {
     Struct(RustStruct),
     Enum(RustEnum),
@@ -204,16 +204,22 @@ pub(crate) fn types_in_scope(
     resolver: &ModuleResolver,
 ) -> ParsedTypes {
     let mut parsed = ParsedTypes::default();
-    visit_definitions(items, source_file, options, resolver, |_, def, info| {
-        for msg in info.warnings {
-            crate::diagnostics::warn(format!("{}: {msg}", def.name()));
-        }
-        match def {
-            Definition::Struct(s) => parsed.structs.push(s),
-            Definition::Enum(e) => parsed.enums.push(e),
-            Definition::Alias(a) => parsed.aliases.push(a),
-        }
-    });
+    visit_definitions(
+        items,
+        source_file,
+        options,
+        &resolver.type_scope(source_file),
+        |_, def, info| {
+            for msg in info.warnings {
+                crate::diagnostics::warn(format!("{}: {msg}", def.name()));
+            }
+            match def {
+                Definition::Struct(s) => parsed.structs.push(s),
+                Definition::Enum(e) => parsed.enums.push(e),
+                Definition::Alias(a) => parsed.aliases.push(a),
+            }
+        },
+    );
     parsed
 }
 
@@ -221,7 +227,7 @@ pub(crate) fn visit_definitions(
     items: &[Item],
     source_file: &Path,
     options: ParseOptions,
-    resolver: &ModuleResolver,
+    scope: &TypeScope<'_>,
     mut visit: impl FnMut(&str, Definition, ModelInfo),
 ) {
     let serializable = if options.expanded && !options.include_all {
@@ -234,7 +240,7 @@ pub(crate) fn visit_definitions(
         source_file,
         options,
         &serializable,
-        &resolver.type_scope(source_file),
+        scope,
         &mut visit,
     );
 }

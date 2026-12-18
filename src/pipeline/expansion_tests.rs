@@ -328,6 +328,34 @@ fn library_and_binary_can_reference_one_shared_event_file() {
 }
 
 #[test]
+fn expansion_keeps_binary_only_and_independently_scanned_child_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default_config();
+    config.input.source_dir = dir.path().to_owned();
+    config.input.exclude = vec!["parent.rs".into()];
+    fs::create_dir(dir.path().join("parent")).unwrap();
+    for (name, source) in [
+        ("lib.rs", "#[cfg(any())] mod events; mod parent;"),
+        ("main.rs", "mod events; fn main() {}"),
+        ("events.rs", "#[ts(include)] pub struct Binary;"),
+        ("parent.rs", "#[ts(include)] struct Hidden; pub mod child;"),
+        ("parent/child.rs", "#[ts(include)] pub struct Child;"),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let expanded = "mod parent { #[ts(include)] struct Hidden; pub mod child { #[ts(include)] pub struct Child; } }";
+    let files = Pipeline::scanner(&config).scan().unwrap();
+    let (commands, resolver) = Pipeline::new(false)
+        .parse_files(&files, &config, Some(expanded))
+        .unwrap();
+    let models =
+        collect::collect_reachable_types(&commands, &resolver, None, &Diagnostics::default());
+    let mut names: Vec<_> = models.structs.iter().map(|s| s.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Binary", "Child"]);
+}
+
+#[test]
 fn cfg_module_alternatives_do_not_override_file_exclusions() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config::default_config();
@@ -360,7 +388,8 @@ fn cfg_module_alternatives_do_not_override_file_exclusions() {
     let sources = BTreeMap::from([(lib, items)]);
     let mut syntax = syn::parse_file(expanded).unwrap();
     let targets = modules::Targets::discover(&config.input).unwrap();
-    let layout = modules::Modules::from_sources(&sources, dir.path(), &targets, Some(&syntax));
+    let layout =
+        modules::Modules::from_sources(&sources, dir.path(), &targets, Some(&syntax)).unwrap();
     layout
         .filter_expanded(
             &mut syntax.items,

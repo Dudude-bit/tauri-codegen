@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use super::RustType;
 
 /// Represents a parsed Tauri command
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TauriCommand {
     /// Wire name used by invoke, including any #[tauri::command(rename = "...")] override
     pub name: String,
@@ -19,7 +19,7 @@ pub struct TauriCommand {
 }
 
 /// Represents a function argument
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CommandArg {
     /// Argument name
     pub name: String,

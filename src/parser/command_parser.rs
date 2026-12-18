@@ -13,12 +13,15 @@ use super::type_extractor::parse_in_scope;
 pub fn parse_commands(content: &str, source_file: &Path) -> Result<Vec<TauriCommand>> {
     let syntax = syn::parse_file(content)?;
     let resolver = ModuleResolver::for_items(&syntax.items);
-    Ok(
-        commands_in_scope(&syntax.items, source_file, &resolver, false)
-            .into_iter()
-            .map(|(_, cmd)| cmd)
-            .collect(),
+    Ok(commands_in_scope(
+        &syntax.items,
+        source_file,
+        &resolver.type_scope(source_file),
+        false,
     )
+    .into_iter()
+    .map(|(_, cmd)| cmd)
+    .collect())
 }
 
 /// Parse commands from `cargo expand` output. Tauri replaces the attribute
@@ -27,12 +30,15 @@ pub fn parse_commands(content: &str, source_file: &Path) -> Result<Vec<TauriComm
 pub fn parse_expanded_commands(content: &str, source_file: &Path) -> Result<Vec<TauriCommand>> {
     let syntax = syn::parse_file(content)?;
     let resolver = ModuleResolver::for_items(&syntax.items);
-    Ok(
-        commands_in_scope(&syntax.items, source_file, &resolver, true)
-            .into_iter()
-            .map(|(_, cmd)| cmd)
-            .collect(),
+    Ok(commands_in_scope(
+        &syntax.items,
+        source_file,
+        &resolver.type_scope(source_file),
+        true,
     )
+    .into_iter()
+    .map(|(_, cmd)| cmd)
+    .collect())
 }
 
 // Import aliases may be declared in files we have not yet seen. Retain
@@ -103,17 +109,11 @@ pub(crate) fn retain_bindings(items: &mut Vec<syn::Item>) {
 pub(crate) fn commands_in_scope(
     items: &[syn::Item],
     source_file: &Path,
-    resolver: &ModuleResolver,
+    scope: &TypeScope<'_>,
     expanded: bool,
 ) -> Vec<(String, TauriCommand)> {
     let mut commands = Vec::new();
-    walk_for_commands(
-        items,
-        expanded,
-        source_file,
-        &resolver.type_scope(source_file),
-        &mut commands,
-    );
+    walk_for_commands(items, expanded, source_file, scope, &mut commands);
     commands
 }
 

@@ -120,6 +120,102 @@ fn path_attributes_bind_events_and_their_dependencies_to_the_declared_module() {
 }
 
 #[test]
+fn shared_source_uses_the_calling_crate_and_reports_incompatible_exports() {
+    let p = Project::with_source("mod events; pub type Data = u32;");
+    p.add_source(
+        "main.rs",
+        r#"
+        mod events;
+        pub type Data = String;
+        #[tauri::command] fn latest() -> events::Event { todo!() }
+    "#,
+    );
+    let event = "pub struct Event { pub data: crate::Data }";
+    p.add_source("events.rs", event);
+    run_generate_ok(&p);
+    let types = fs::read_to_string(&p.types_out).unwrap();
+    assert_contains(&types, "export type Data = string;");
+    p.add_source("events.rs", &format!("#[ts(include)] {event}"));
+    let result = run_generate_err(&p);
+    assert_contains(&String::from_utf8_lossy(&result.stderr), "conflict");
+    assert_eq!(fs::read_to_string(&p.types_out).unwrap(), types);
+}
+
+#[test]
+fn shared_command_is_emitted_once_only_for_compatible_bindings() {
+    let p = Project::with_source("mod events; pub type Data = u32;");
+    p.add_source(
+        "main.rs",
+        "mod events; pub type Data = String; fn main() {}",
+    );
+    let source = r#"
+        #[ts(include)] pub struct Update { pub item: Entry }
+        pub type Entry = Item;
+        pub struct Item { pub tags: Vec<String> }
+        #[tauri::command] fn ping() -> Update { todo!() }
+    "#;
+    p.add_source("events.rs", source);
+    run_generate_ok(&p);
+    let commands = fs::read_to_string(&p.commands_out).unwrap();
+    assert_eq!(commands.matches("function ping(").count(), 1);
+    assert_contains(&commands, "Promise<Update>");
+    p.add_source("events.rs", &source.replace("Vec<String>", "crate::Data"));
+    run_generate_err(&p);
+    assert_eq!(fs::read_to_string(p.commands_out).unwrap(), commands);
+}
+
+#[test]
+fn cargo_package_root_resolves_binary_imports_from_the_library() {
+    let p = Project::with_source("#[ts(include)] pub struct Progress { pub id: u32 }");
+    fs::write(
+        p.root().join("src-tauri/Cargo.toml"),
+        "[package]\nname='my-demo'\nversion='1.0.0'",
+    )
+    .unwrap();
+    p.add_source(
+        "main.rs",
+        r#"
+        use my_demo::Progress as Event;
+        #[tauri::command] fn latest() -> Event { todo!() }
+    "#,
+    );
+    let file = p.root().join("tauri-codegen.toml");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)
+            .unwrap()
+            .replace("src-tauri/src", "src-tauri"),
+    )
+    .unwrap();
+    run_generate_ok(&p);
+    let commands = fs::read_to_string(p.commands_out).unwrap();
+    assert_contains(&commands, "Promise<Event>");
+    let types = fs::read_to_string(p.types_out).unwrap();
+    assert_contains(&types, "export type Event = Progress;");
+}
+
+#[test]
+fn explicit_binary_modules_are_not_inferred_as_additional_targets() {
+    let p = Project::with_source("");
+    fs::write(
+        p.root().join("src-tauri/Cargo.toml"),
+        "[package]\nname='demo'\nautobins=false\n[[bin]]\nname='admin'\npath='src/bin/admin.rs'",
+    )
+    .unwrap();
+    p.add_source(
+        "bin/admin.rs",
+        "pub type Data = String; mod z; fn main() {}",
+    );
+    p.add_source(
+        "bin/z.rs",
+        "#[ts(include)] pub struct Event { pub data: crate::Data }",
+    );
+    run_generate_ok(&p);
+    let types = fs::read_to_string(p.types_out).unwrap();
+    assert_contains(&types, "export type Data = string;");
+}
+
+#[test]
 fn conflicts_with_explicit_exports_leave_existing_files_intact() {
     let p = Project::with_source(
         r#"

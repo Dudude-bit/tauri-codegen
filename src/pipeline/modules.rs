@@ -13,6 +13,9 @@ type Sources = BTreeMap<PathBuf, Vec<Item>>;
 
 pub(super) struct Targets {
     pub library: PathBuf,
+    pub library_name: Option<String>,
+    base: PathBuf,
+    autobins: bool,
     binaries: HashSet<PathBuf>,
 }
 
@@ -20,6 +23,9 @@ impl Targets {
     pub fn discover(input: &InputConfig) -> Result<Self> {
         let mut targets = Self {
             library: input.source_dir.join("lib.rs"),
+            library_name: None,
+            base: input.source_dir.clone(),
+            autobins: true,
             binaries: HashSet::new(),
         };
         let Some(manifest) = input.manifest().filter(|path| path.is_file()) else {
@@ -29,6 +35,22 @@ impl Targets {
             .with_context(|| format!("Cannot read {}", manifest.display()))?;
         let config: toml::Value =
             toml::from_str(&src).with_context(|| format!("Cannot parse {}", manifest.display()))?;
+        let package = config.get("package");
+        let src = manifest.parent().unwrap_or(Path::new("")).join("src");
+        if src.is_dir() {
+            targets.base = relative_to_root(&input.source_dir, src);
+            targets.library = targets.base.join("lib.rs");
+        }
+        targets.autobins = package
+            .and_then(|p| p.get("autobins"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        targets.library_name = config
+            .get("lib")
+            .and_then(|lib| lib.get("name"))
+            .or_else(|| package.and_then(|p| p.get("name")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.replace('-', "_"));
         let path = |target: &toml::Value| {
             let file = target.get("path")?.as_str()?;
             let path = manifest.parent()?.join(file);
@@ -56,11 +78,10 @@ fn relative_to_root(root: &Path, path: PathBuf) -> PathBuf {
 
 #[derive(Default)]
 pub(super) struct Modules {
-    pub names: HashMap<PathBuf, String>,
-    pub shared: Vec<(String, String)>,
+    pub names: HashMap<PathBuf, Vec<String>>,
     external: HashMap<String, Vec<PathBuf>>,
     inline: HashSet<String>,
-    expanded_paths: HashMap<String, String>,
+    expanded_paths: HashMap<String, Option<String>>,
 }
 
 fn path_attribute(module: &syn::ItemMod) -> Option<String> {
@@ -76,9 +97,8 @@ impl Modules {
         for item in items {
             let Item::Mod(module) = item else { continue };
             let key = format!("{parent}::{}", rust_name(&module.ident));
-            if let Some(path) = path_attribute(module) {
-                self.expanded_paths.insert(key.clone(), path);
-            }
+            self.expanded_paths
+                .insert(key.clone(), path_attribute(module));
             if let Some((_, inner)) = &module.content {
                 self.expanded_paths(&key, inner);
             }
@@ -121,25 +141,28 @@ impl Modules {
         root: &Path,
         targets: &Targets,
         expanded: Option<&syn::File>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut modules = Self::default();
         if let Some(syntax) = expanded {
+            modules.expanded_paths.insert("crate".into(), None);
             modules.expanded_paths("crate", &syntax.items);
         }
         let lib = &targets.library;
-        let main = root.join("main.rs");
-        let bin = root.join("bin");
+        let main = targets.base.join("main.rs");
+        let bin = targets.base.join("bin");
         let mut pending = Vec::new();
         for path in sources.keys() {
             let is_bin = path.strip_prefix(&bin).is_ok_and(|p| {
                 p.components().count() == 1
                     || (p.components().count() == 2 && p.ends_with("main.rs"))
             });
+            let binary =
+                (targets.autobins && (path == &main || is_bin)) || targets.binaries.contains(path);
             let key = if path == lib
-                || (path == &main && !sources.contains_key(lib) && expanded.is_none())
+                || (binary && path == &main && !sources.contains_key(lib) && expanded.is_none())
             {
                 "crate".to_string()
-            } else if path == &main || is_bin || targets.binaries.contains(path) {
+            } else if binary {
                 let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
                 format!("crate::{}", relative.replace('\\', "/"))
             } else {
@@ -147,19 +170,31 @@ impl Modules {
             };
             pending.push((path.clone(), key, path.parent().unwrap_or(root).to_owned()));
         }
-        // A shared file should use the library's active expansion when available.
         pending.sort_by_key(|(_, key, _)| key == "crate");
         while let Some((path, key, dir)) = pending.pop() {
-            let Some(items) = sources.get(&path) else {
-                continue;
-            };
-            if let Some(primary) = modules.names.get(&path) {
-                if primary != &key {
-                    modules.shared.push((key, primary.clone()));
-                }
+            let names = modules.names.entry(path.clone()).or_default();
+            if names.iter().any(|name| {
+                name == &key || key.strip_prefix(name).is_some_and(|s| s.starts_with("::"))
+            }) {
                 continue;
             }
-            modules.names.insert(path.clone(), key.clone());
+            names.push(key.clone());
+            let omitted;
+            let items = if let Some(items) = sources.get(&path) {
+                items
+            } else if expanded.is_some()
+                && path.is_file()
+                && sources.keys().any(|p| p.starts_with(&dir))
+                && path.canonicalize()?.starts_with(root.canonicalize()?)
+            {
+                // The parent file can be excluded while its children are scanned.
+                // Read only the module layout, never its models or commands.
+                omitted = syn::parse_file(&std::fs::read_to_string(&path)?)
+                    .with_context(|| format!("Cannot locate modules in {}", path.display()))?;
+                &omitted.items
+            } else {
+                continue;
+            };
             modules.visit(
                 root,
                 items,
@@ -169,7 +204,7 @@ impl Modules {
                 &mut pending,
             );
         }
-        modules
+        Ok(modules)
     }
 
     fn visit(
@@ -185,12 +220,12 @@ impl Modules {
             let Item::Mod(module) = item else { continue };
             let name = rust_name(&module.ident);
             let key = format!("{parent}::{name}");
-            let path = self
-                .expanded_paths
-                .get(&key)
-                .cloned()
-                .or_else(|| path_attribute(module))
-                .map(|p| relative_to_root(root, attr_dir.join(p)));
+            let path = match self.expanded_paths.get(&key) {
+                Some(active) => active.clone(),
+                None if self.expanded_paths.contains_key(parent) => continue,
+                None => path_attribute(module),
+            }
+            .map(|p| relative_to_root(root, attr_dir.join(p)));
             if let Some((_, inner)) = &module.content {
                 self.inline.insert(key.clone());
                 let child = path.unwrap_or_else(|| dir.join(name));

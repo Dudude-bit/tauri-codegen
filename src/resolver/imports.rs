@@ -65,16 +65,26 @@ impl ModuleResolver {
     }
 
     pub(crate) fn index_definitions(&mut self, path: &Path, items: &[Item]) {
+        let module = self.type_scope(path).module;
+        self.index_definitions_in(path, items, &module);
+    }
+
+    pub(crate) fn index_definitions_in(&mut self, path: &Path, items: &[Item], base: &str) {
         let mut definitions = std::mem::take(&mut self.definitions);
         let mut details = std::mem::take(&mut self.details);
         let mut included = std::mem::take(&mut self.included);
+        let mut shared_keys = std::mem::take(&mut self.shared_keys);
+        let primary = self.type_scope(path).module;
         visit_definitions(
             items,
             path,
             ParseOptions::SOURCE_ALL,
-            self,
+            &self.module_scope(base),
             |module, mut def, info| {
                 let key = format!("{module}::{}", def.name());
+                if base != primary {
+                    shared_keys.insert(key.clone(), key.replacen(base, &primary, 1));
+                }
                 let values = definitions.entry(def.name().to_owned()).or_default();
                 if path == Path::new("<cargo-expand>") {
                     if let Some(scope) = self.scopes.get(module) {
@@ -91,6 +101,45 @@ impl ModuleResolver {
         self.definitions = definitions;
         self.details = details;
         self.included = included;
+        self.shared_keys = shared_keys;
+    }
+
+    // Sharing a file does not imply sharing its wire format. A crate-relative
+    // reference can differ between targets, including through nested types.
+    pub(crate) fn resolve_shared_types(&mut self) {
+        let mut shared = std::mem::take(&mut self.shared_keys);
+        while !shared.is_empty() {
+            let normalized = |key: &str| {
+                let binding = self.lookup(key, Path::new("")).ok()??;
+                let mut def = binding.definition?.clone();
+                let mut info = self.details.get(key)?.clone();
+                info.include = false;
+                if let Some(target) = &mut info.rust_alias_target {
+                    if let Some(primary) = shared.get(target) {
+                        target.clone_from(primary);
+                    }
+                }
+                def.bind_references("", &shared, &mut info);
+                Some((def, info))
+            };
+            let distinct: Vec<_> = shared
+                .iter()
+                .filter(|(key, primary)| {
+                    !matches!(
+                        (normalized(key), normalized(primary)),
+                        (Some(a), Some(b)) if a == b
+                    )
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            if distinct.is_empty() {
+                break;
+            }
+            for key in distinct {
+                shared.remove(&key);
+            }
+        }
+        self.shared_keys = shared;
     }
 
     pub(crate) fn merge_expanded_scopes(&mut self, items: &[Item]) {
@@ -106,17 +155,8 @@ impl ModuleResolver {
         }
     }
 
-    pub(crate) fn link_shared_module(&mut self, module: &str, primary: String) {
-        let Some((parent, name)) = module.rsplit_once("::") else {
-            return;
-        };
-        if let Some((_, origin)) = self
-            .scopes
-            .get_mut(parent)
-            .and_then(|s| s.names.get_mut(name))
-        {
-            *origin = Origin::Shared(primary);
-        }
+    pub(crate) fn index_shared_module(&mut self, path: &Path, items: &[Item], module: &str) {
+        self.index_module(module, items, path, &mut FileScope::default());
     }
 
     pub(crate) fn index_file(

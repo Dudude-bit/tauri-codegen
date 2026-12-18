@@ -63,9 +63,13 @@ impl ModuleResolver {
     }
 
     pub(crate) fn root_scope(&self) -> TypeScope<'_> {
+        self.module_scope("crate")
+    }
+
+    pub(crate) fn module_scope(&self, module: &str) -> TypeScope<'_> {
         TypeScope {
             resolver: self,
-            module: "crate".into(),
+            module: module.into(),
         }
     }
 
@@ -96,9 +100,15 @@ impl ModuleResolver {
                 Some((parent, _)) => parent.to_owned(),
                 None => return Ok(None),
             },
-            name => self
-                .member(module, name, seen)?
-                .unwrap_or_else(|| name.to_owned()),
+            name => match self.member(module, name, seen)? {
+                Some(found) => found,
+                None if crate_root(module) != "crate"
+                    && self.library_name.as_deref() == Some(name) =>
+                {
+                    "crate".into()
+                }
+                None => name.to_owned(),
+            },
         };
         for name in rest {
             if name == "super" {
@@ -143,7 +153,6 @@ impl ModuleResolver {
             }
             match origin {
                 Origin::Local => return Ok(Some(key)),
-                Origin::Shared(primary) => return Ok(Some(primary.clone())),
                 Origin::Ambiguous => return Err(vec![scope.file.clone()]),
                 Origin::Import(_) => {}
             }
