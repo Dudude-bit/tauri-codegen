@@ -1,10 +1,12 @@
 //! Interpret all field, variant or container attributes in one pass.
-use syn::{punctuated::Punctuated, Attribute, Expr, Lit, Meta, Token};
+use syn::{punctuated::Punctuated, Attribute, Meta, Token};
 
 use crate::models::RustType;
+use crate::utils::string_value as value;
 
 #[derive(Debug, Default)]
 pub(super) struct Attrs {
+    pub include: bool,
     pub rename: Option<String>,
     pub rename_all: Option<String>,
     pub rename_all_fields: Option<String>,
@@ -35,6 +37,7 @@ impl Attrs {
             for meta in items {
                 let path = meta.path();
                 if ts {
+                    parsed.include |= matches!(&meta, Meta::Path(p) if p.is_ident("include"));
                     parsed.optional |= path.is_ident("optional");
                 } else if path.is_ident("rename") {
                     merge_rename(&mut parsed.rename, &meta);
@@ -140,17 +143,6 @@ fn merge_rename(target: &mut Option<String>, meta: &Meta) {
     } else {
         *target = value(meta);
     }
-}
-
-fn value(meta: &Meta) -> Option<String> {
-    let Meta::NameValue(nv) = meta else {
-        return None;
-    };
-    let Expr::Lit(lit) = &nv.value else {
-        return None;
-    };
-    let Lit::Str(s) = &lit.lit else { return None };
-    Some(s.value())
 }
 
 pub(super) fn rename_field(name: &str, rule: Option<&str>) -> Option<String> {

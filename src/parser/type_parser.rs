@@ -96,6 +96,7 @@ pub fn parse_types(
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ModelInfo {
+    pub include: bool,
     pub warnings: Vec<String>,
     pub defaults: std::collections::BTreeMap<String, crate::models::RustType>,
     pub tag: Option<(String, String)>,
@@ -184,6 +185,14 @@ impl Definition {
             Self::Struct(s) => &s.source_file,
             Self::Enum(e) => &e.source_file,
             Self::Alias(a) => &a.source_file,
+        }
+    }
+
+    pub(crate) fn set_source(&mut self, source: &Path) {
+        match self {
+            Self::Struct(s) => s.source_file = source.to_owned(),
+            Self::Enum(e) => e.source_file = source.to_owned(),
+            Self::Alias(a) => a.source_file = source.to_owned(),
         }
     }
 }
@@ -418,6 +427,7 @@ fn parse_struct(
 ) -> RustStruct {
     let (generics, params) = generics(&item.generics, scope, info);
     let attrs = Attrs::parse(&item.attrs);
+    info.include = attrs.include;
     if let Some(tag) = &attrs.tag {
         let value = attrs
             .rename
@@ -457,6 +467,7 @@ fn parse_enum(
 ) -> RustEnum {
     let (generics, params) = generics(&item.generics, scope, info);
     let attrs = Attrs::parse(&item.attrs);
+    info.include = attrs.include;
     let representation = match (attrs.untagged, attrs.tag, attrs.content) {
         (true, _, _) => EnumRepresentation::Untagged,
         (_, Some(tag), Some(content)) => EnumRepresentation::Adjacent { tag, content },

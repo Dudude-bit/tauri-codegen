@@ -47,7 +47,7 @@ impl Scanner {
 
     /// Check if a path should be excluded
     /// Uses component-based matching for more precise exclusion
-    fn is_excluded(&self, path: &Path) -> bool {
+    pub(crate) fn is_excluded(&self, path: &Path) -> bool {
         path.components().any(|part| {
             self.exclude_patterns
                 .iter()

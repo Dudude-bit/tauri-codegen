@@ -15,7 +15,7 @@ pub(crate) use type_paths::TypeScope;
 
 use crate::models::{RustType, RustTypeAlias};
 use crate::utils::simple_name;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::parser::type_parser::{Definition, ModelInfo};
@@ -73,6 +73,7 @@ pub struct ImportedType {
 #[derive(Debug, Default)]
 pub struct ModuleResolver {
     definitions: HashMap<String, Vec<(String, Definition)>>,
+    pub(crate) included: BTreeMap<String, PathBuf>,
     pub(crate) details: HashMap<String, ModelInfo>,
     scopes: HashMap<String, ModuleScope>,
     files: HashMap<PathBuf, FileScope>,
@@ -89,6 +90,7 @@ struct ModuleScope {
 #[derive(Debug)]
 enum Origin {
     Local,
+    Shared(String),
     Import(ModulePath),
     Ambiguous,
 }

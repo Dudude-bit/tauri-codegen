@@ -25,9 +25,24 @@ pub struct InputConfig {
     /// Use cargo expand to handle macro-generated types (slower but more complete)
     #[serde(default)]
     pub use_cargo_expand: bool,
-    /// Cargo manifest path for cargo expand (defaults to Cargo.toml in source_dir parent)
+    /// Cargo manifest for target paths and macro expansion (auto-detected if omitted).
     #[serde(default)]
     pub cargo_manifest: Option<PathBuf>,
+}
+
+impl InputConfig {
+    pub(crate) fn manifest(&self) -> Option<PathBuf> {
+        self.cargo_manifest
+            .clone()
+            .map(|path| {
+                if path.is_dir() {
+                    path.join("Cargo.toml")
+                } else {
+                    path
+                }
+            })
+            .or_else(|| crate::cargo_expand::find_cargo_manifest(&self.source_dir))
+    }
 }
 
 /// Output configuration - where to write generated TypeScript files

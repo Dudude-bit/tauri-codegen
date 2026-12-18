@@ -144,7 +144,7 @@ fn object(
         inline |= ctx.references_alias(ty);
         if let RustType::Custom { name, .. } = ty {
             let simple = crate::utils::simple_name(name);
-            if ctx.is_enum(simple) {
+            if ctx.declaration(name) == Some(super::Declaration::Enum) {
                 crate::diagnostics::warn(format!(
                     "#[serde(flatten)] on field '{}' targets enum '{simple}'. Only variants that serialize as a map can be flattened.",
                     field.name

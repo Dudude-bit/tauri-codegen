@@ -103,16 +103,23 @@ impl GeneratorContext {
         ))
     }
 
+    fn declaration(&self, path: &str) -> Option<Declaration> {
+        if self.unresolved.contains(path) {
+            return None;
+        }
+        self.custom_types
+            .get(crate::utils::simple_name(path))
+            .copied()
+    }
+
     fn resolved(&self, path: &str) -> bool {
-        !self.unresolved.contains(path) && self.is_custom_type(crate::utils::simple_name(path))
+        self.declaration(path).is_some()
     }
 
     fn unit(&self, ty: &RustType) -> bool {
         match ty {
             RustType::Unit => true,
-            RustType::Custom { name, .. } => {
-                self.custom_types.get(crate::utils::simple_name(name)) == Some(&Declaration::Unit)
-            }
+            RustType::Custom { name, .. } => self.declaration(name) == Some(Declaration::Unit),
             _ => false,
         }
     }
@@ -121,9 +128,8 @@ impl GeneratorContext {
         let mut found = false;
         crate::models::walk_custom_type_names(ty, &mut |path| {
             found |= self
-                .custom_types
-                .get(crate::utils::simple_name(path))
-                .is_some_and(|kind| *kind != Declaration::Interface);
+                .declaration(path)
+                .is_some_and(|kind| kind != Declaration::Interface);
         });
         found
     }

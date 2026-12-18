@@ -59,7 +59,7 @@ impl ModuleResolver {
     /// Parse a file and extract its scope (imports, local types, submodules)
     pub fn parse_file(&mut self, path: &Path, content: &str, base_path: &Path) -> Result<()> {
         let syntax = syn::parse_file(content)?;
-        self.index_file(path, &syntax.items, base_path);
+        self.index_file(path, &syntax.items, base_path, None);
         self.index_definitions(path, &syntax.items);
         Ok(())
     }
@@ -67,21 +67,22 @@ impl ModuleResolver {
     pub(crate) fn index_definitions(&mut self, path: &Path, items: &[Item]) {
         let mut definitions = std::mem::take(&mut self.definitions);
         let mut details = std::mem::take(&mut self.details);
+        let mut included = std::mem::take(&mut self.included);
         visit_definitions(
             items,
             path,
             ParseOptions::SOURCE_ALL,
             self,
-            |module, def, info| {
+            |module, mut def, info| {
                 let key = format!("{module}::{}", def.name());
                 let values = definitions.entry(def.name().to_owned()).or_default();
                 if path == Path::new("<cargo-expand>") {
-                    match values.iter().filter(|(item, _)| *item == key).count() {
-                        0 => {}
-                        1 => return,
-                        // Multiple source definitions behind cfg. Expansion selects the active one.
-                        _ => values.retain(|(item, _)| *item != key),
+                    if let Some(scope) = self.scopes.get(module) {
+                        def.set_source(&scope.file);
                     }
+                }
+                if info.include {
+                    included.insert(key.clone(), def.source().to_owned());
                 }
                 details.insert(key.clone(), info);
                 values.push((key, def));
@@ -89,31 +90,45 @@ impl ModuleResolver {
         );
         self.definitions = definitions;
         self.details = details;
+        self.included = included;
     }
 
-    // Resolve generated items in their own modules, while source declarations
-    // retain their original serde attributes and file locations.
     pub(crate) fn merge_expanded_scopes(&mut self, items: &[Item]) {
         let expanded = Self::for_items(items);
         for (module, scope) in expanded.scopes {
-            let dest = self.scopes.entry(module).or_insert_with(|| ModuleScope {
-                file: "<cargo-expand>".into(),
-                ..Default::default()
-            });
-            for (name, binding) in scope.names {
-                dest.names.entry(name).or_insert(binding);
+            let dest = self.scopes.entry(module).or_default();
+            if dest.file.as_os_str().is_empty() {
+                dest.file = "<cargo-expand>".into();
             }
-            for glob in scope.globs {
-                if !dest.globs.contains(&glob) {
-                    dest.globs.push(glob);
-                }
-            }
+            // Mutually exclusive imports may be ambiguous in the unexpanded file.
+            dest.names = scope.names;
+            dest.globs = scope.globs;
         }
     }
 
-    pub(crate) fn index_file(&mut self, path: &Path, items: &[Item], base_path: &Path) {
+    pub(crate) fn link_shared_module(&mut self, module: &str, primary: String) {
+        let Some((parent, name)) = module.rsplit_once("::") else {
+            return;
+        };
+        if let Some((_, origin)) = self
+            .scopes
+            .get_mut(parent)
+            .and_then(|s| s.names.get_mut(name))
+        {
+            *origin = Origin::Shared(primary);
+        }
+    }
+
+    pub(crate) fn index_file(
+        &mut self,
+        path: &Path,
+        items: &[Item],
+        base_path: &Path,
+        module: Option<&str>,
+    ) {
         if let Some(previous) = self.files.remove(path) {
             self.scopes.retain(|_, scope| scope.file != path);
+            self.included.retain(|_, source| source != path);
             for name in previous.local_types.keys() {
                 if let Some(files) = self.type_definitions.get_mut(name) {
                     files.retain(|file| file != path);
@@ -141,7 +156,11 @@ impl ModuleResolver {
             ..Default::default()
         };
 
-        self.index_module(&self.module_key(&scope, path), items, path, &mut scope);
+        let module = module
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.module_key(&scope, path));
+        scope.module_path = module.split("::").map(str::to_owned).collect();
+        self.index_module(&module, items, path, &mut scope);
         for name in scope.local_types.keys() {
             self.register_type_definition(name, path);
         }

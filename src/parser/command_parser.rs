@@ -87,10 +87,14 @@ pub(crate) fn retain_bindings(items: &mut Vec<syn::Item>) {
             block.items.shrink_to_fit();
             !block.items.is_empty()
         }
-        syn::Item::Mod(m) => m.content.as_mut().is_some_and(|(_, inner)| {
-            retain_bindings(inner);
-            !inner.is_empty()
-        }),
+        syn::Item::Use(_) => true,
+        syn::Item::Mod(m) => {
+            m.attrs.retain(|a| a.path().is_ident("path"));
+            if let Some((_, inner)) = &mut m.content {
+                retain_bindings(inner);
+            }
+            true
+        }
         _ => false,
     });
     items.shrink_to_fit();
@@ -143,21 +147,22 @@ fn walk_for_commands(
     }
     let command = |sig: &syn::Signature, attrs: &[syn::Attribute]| {
         let attr = attrs.iter().find(|attr| is_tauri_command_attr(attr, scope));
+        let ident = crate::utils::rust_name(&sig.ident);
         if expanded {
-            if !markers.contains(&sig.ident.to_string()) {
+            if !markers.contains(&ident) {
                 return None;
             }
         } else if attr.is_none() {
             return None;
         }
         let mut cmd = parse_command_from_signature(sig, attr, source_file, scope);
-        if snake_case.contains(&cmd.name) {
+        if snake_case.contains(&ident) {
             cmd.rename_all = Some("snake_case".into());
         }
-        if let Some(name) = names.get(&cmd.name) {
+        if let Some(name) = names.get(&ident) {
             cmd.name.clone_from(name);
         }
-        Some((format!("{}::{}", scope.module, sig.ident), cmd))
+        Some((format!("{}::{ident}", scope.module), cmd))
     };
     for item in items {
         match item {

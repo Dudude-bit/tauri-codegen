@@ -16,6 +16,19 @@ pub(crate) struct TypeScope<'a> {
 
 const BINARY_ROOT: &str = "crate::main.rs";
 
+// Binary targets use a source filename as their first (non-Rust) segment.
+fn crate_root(module: &str) -> &str {
+    if let Some(root) = module
+        .strip_prefix("crate::")
+        .and_then(|s| s.split("::").next())
+    {
+        if root.ends_with(".rs") {
+            return &module[.."crate::".len() + root.len()];
+        }
+    }
+    "crate"
+}
+
 impl ModuleResolver {
     // The two crate roots of a Tauri app can declare different imports.
     // A module in its own file follows the root that declares it.
@@ -61,7 +74,7 @@ impl ModuleResolver {
             resolver: self,
             module: self
                 .file_scope(file)
-                .map(|s| self.module_key(s, file))
+                .map(|s| s.module_path.join("::"))
                 .unwrap_or_else(|| "crate".into()),
         }
     }
@@ -77,8 +90,7 @@ impl ModuleResolver {
         };
         let mut current = match first.as_str() {
             "" => return Ok(Some(path.join("::"))),
-            "crate" if module.starts_with(BINARY_ROOT) => BINARY_ROOT.into(),
-            "crate" => "crate".into(),
+            "crate" => crate_root(module).into(),
             "self" => module.to_owned(),
             "super" => match module.rsplit_once("::") {
                 Some((parent, _)) => parent.to_owned(),
@@ -131,6 +143,7 @@ impl ModuleResolver {
             }
             match origin {
                 Origin::Local => return Ok(Some(key)),
+                Origin::Shared(primary) => return Ok(Some(primary.clone())),
                 Origin::Ambiguous => return Err(vec![scope.file.clone()]),
                 Origin::Import(_) => {}
             }
@@ -196,6 +209,10 @@ impl ModuleResolver {
 }
 
 impl TypeScope<'_> {
+    pub(crate) fn is_binary(&self) -> bool {
+        crate_root(&self.module) != "crate"
+    }
+
     pub(crate) fn child(&self, name: &syn::Ident) -> Self {
         Self {
             resolver: self.resolver,
