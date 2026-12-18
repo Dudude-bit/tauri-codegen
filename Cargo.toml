@@ -3,10 +3,10 @@ members = [".", "tauri-ts-generator-derive"]
 
 [package]
 name = "tauri-ts-generator"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 rust-version = "1.80"
-description = "CLI tool to generate TypeScript bindings from Tauri commands"
+description = "Generate TypeScript bindings for Tauri commands and event payloads"
 authors = ["kirillinakin <kirillinyakin@yandex.ru>"]
 repository = "https://github.com/Dudude-bit/tauri-codegen"
 license = "MIT"
